@@ -127,7 +127,7 @@ export class GatewayClient {
     const headers: Record<string, string> = {
       Accept: "text/html,application/json",
       Referer: this.origin + "/",
-      "User-Agent": "comcast-gateway-telemetry",
+      "User-Agent": "xfinity-gateway-telemetry",
     };
     if (method === "POST")
       headers["Content-Type"] = "application/x-www-form-urlencoded";

@@ -74,4 +74,4 @@ WAN totals cover all bytes the selected interface counts. Use the stored counter
 
 Use `mikrotik_snmp_up` to identify unavailable router data. A successful push records in VictoriaMetrics even when the router poll fails, so an omitted WAN sample is distinct from a measured zero.
 
-The router ping and Comcast Gateway Telemetry observe different devices. Compare router replies with the modem's page readings and the external probes when investigating a stall.
+The router ping and Xfinity Gateway Telemetry observe different devices. Compare router replies with the modem's page readings and the external probes when investigating a stall.

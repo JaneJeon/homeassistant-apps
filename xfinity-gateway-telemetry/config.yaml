@@ -1,8 +1,8 @@
-name: Comcast Gateway Telemetry
-version: 0.4.5
+name: Xfinity Gateway Telemetry
+version: 0.4.6
 slug: xb3-telemetry
 description: Read-only XB3 and XB7 modem metrics, internet probes and speed tests for Prometheus
-url: https://github.com/JaneJeon/homeassistant-apps/tree/main/comcast-gateway-telemetry
+url: https://github.com/JaneJeon/homeassistant-apps/tree/master/xfinity-gateway-telemetry
 arch:
   - aarch64
   - amd64
