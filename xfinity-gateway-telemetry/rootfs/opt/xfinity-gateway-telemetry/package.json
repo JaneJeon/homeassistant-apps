@@ -1,6 +1,6 @@
 {
-  "name": "comcast-gateway-telemetry",
-  "version": "0.4.5",
+  "name": "xfinity-gateway-telemetry",
+  "version": "0.4.6",
   "private": true,
   "type": "module",
   "engines": {

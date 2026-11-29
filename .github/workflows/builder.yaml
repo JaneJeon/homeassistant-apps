@@ -6,10 +6,10 @@ env:
 on:
   pull_request:
     branches:
-      - main
+      - master
   push:
     branches:
-      - main
+      - master
 
 permissions:
   contents: read
@@ -44,8 +44,8 @@ jobs:
         run: |
           changed_apps=()
 
-          # If the workflow file itself changed, rebuild all apps
-          if [[ "${CHANGED_FILES}" =~ \.github/workflows/(builder|build-app)\.yaml ]]; then
+          # If the shared image build changed, rebuild all apps
+          if [[ "${CHANGED_FILES}" =~ \.github/workflows/build-app\.yaml ]]; then
             changed_apps=(${APPS})
           else
             for app in ${APPS}; do

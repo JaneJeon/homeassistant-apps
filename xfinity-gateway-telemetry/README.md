@@ -1,4 +1,4 @@
-# Comcast Gateway Telemetry
+# Xfinity Gateway Telemetry
 
 TypeScript telemetry for the ARRIS TG1682P XB3 and TG4482A XB7. It records
 individually timed IPv4 probes, passive gateway observations and retrieval
