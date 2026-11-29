@@ -4,6 +4,7 @@ import { GatewayClient, GatewayError } from "../src/client.js";
 
 type SeenRequest = {
   path: string;
+  search: string;
   method: string;
   headers: Headers;
   body: string;
@@ -37,18 +38,22 @@ function seen(url: string | URL, init?: RequestInit): SeenRequest {
         : "";
   return {
     path: new URL(String(url)).pathname,
+    search: new URL(String(url)).search,
     method: init?.method ?? "GET",
     headers: new Headers(init?.headers),
     body,
   };
 }
 
+const phpLoginForm =
+  '<form action="check.php" method="post" id="pageForm"><input name="username"><input type="password" name="password"></form>';
+
 function successfulLoginFetcher(requests: SeenRequest[]) {
   return async (url: string | URL, init?: RequestInit): Promise<Response> => {
     const request = seen(url, init);
     requests.push(request);
     if (request.path === "/")
-      return responseAt(url, "<html>router sign in</html>", 200, {
+      return responseAt(url, phpLoginForm, 200, {
         "set-cookie": "csrfp_token=csrf-value; Path=/",
       });
     if (request.path === "/check.php" && request.method === "POST") {
@@ -73,6 +78,149 @@ function successfulLoginFetcher(requests: SeenRequest[]) {
 }
 
 describe("GatewayClient", () => {
+  it("uses the observed JST login form and selects the corresponding diagnostic paths", async () => {
+    const requests: SeenRequest[] = [];
+    let logsPage = '<script>var token = "Inline123";</script>';
+    let redirectLogs = false;
+    const client = new GatewayClient(
+      "http://router.test",
+      "u",
+      "p",
+      1000,
+      async (url, init) => {
+        const request = seen(url, init);
+        requests.push(request);
+        switch (request.path) {
+          case "/":
+            return responseAt(url, "", 302, { location: "/index.jst" });
+          case "/index.jst":
+            return response(
+              '<form method="post" action="check.jst"><input name="username"><input name="password"><input name="locale" value="false"></form>',
+            );
+          case "/check.jst":
+            return responseAt(url, "", 302, {
+              location: "at_a_glance.jst",
+              "set-cookie": "DUKSID=test-session; Path=/",
+            });
+          case "/at_a_glance.jst":
+            return response('<a href="home_loggedout.jst">Logout</a>');
+          case "/network_setup.jst":
+          case "/hardware.jst":
+          case "/lan.jst":
+            return response(request.path);
+          case "/troubleshooting_logs.jst":
+            return responseAt(url, logsPage, 200, {
+              "set-cookie": "csrfp_token=test-csrf; Path=/",
+            });
+          case "/actionHandler/ajax_troubleshooting_logs.jst":
+            return redirectLogs
+              ? responseAt(url, "", 302, { location: "/hardware.jst" })
+              : response("[]");
+          default:
+            return response("", 404);
+        }
+      },
+    );
+    assert.equal(await client.network(), "/network_setup.jst");
+    assert.equal(await client.hardware(), "/hardware.jst");
+    assert.equal(await client.lan(), "/lan.jst");
+    assert.equal(await client.logs("event", "Last week"), "[]");
+    const posts = requests.filter((request) => request.method === "POST");
+    assert.deepEqual(
+      posts.map((request) => request.path),
+      ["/check.jst"],
+    );
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(posts[0].body)), {
+      username: "u",
+      password: "p",
+      locale: "false",
+    });
+    const query = requests.find(
+      (request) => request.path === "/actionHandler/ajax_troubleshooting_logs.jst",
+    );
+    assert.ok(query);
+    assert.equal(query.method, "GET");
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(query.search)), {
+      mode: "event",
+      timef: "Last week",
+      csrfp_token: "Inline123",
+    });
+    assert.equal(
+      query.headers.get("referer"),
+      "http://router.test/troubleshooting_logs.jst",
+    );
+    assert.equal(query.headers.get("csrfp_token"), null);
+    assert.match(query.headers.get("cookie") ?? "", /DUKSID=test-session/);
+    assert.ok(
+      requests
+        .filter((request) => request.method === "GET")
+        .every((request) => !request.body),
+    );
+
+    redirectLogs = true;
+    await assert.rejects(client.logs("firewall"), { code: "http_failed" });
+    assert.equal(requests.at(-1)?.path, query.path);
+
+    logsPage = "";
+    await assert.rejects(client.logs("system"), { code: "auth_failed" });
+    assert.equal(requests.at(-1)?.path, "/troubleshooting_logs.jst");
+  });
+
+  it("rejects a missing or unrecognized login form without posting", async () => {
+    for (const html of [
+      "<html>Generic landing page</html>",
+      '<form action="https://other.test/check.jst" method="post"><input name="username"><input name="password"></form>',
+    ]) {
+      const requests: SeenRequest[] = [];
+      const client = new GatewayClient(
+        "http://router.test",
+        "u",
+        "p",
+        1000,
+        async (url, init) => {
+          requests.push(seen(url, init));
+          return response(html);
+        },
+      );
+      await assert.rejects(client.network(), { code: "auth_failed" });
+      await assert.rejects(client.network(), { code: "auth_backoff" });
+      assert.deepEqual(
+        requests.map((request) => request.method),
+        ["GET"],
+      );
+    }
+  });
+
+  it("does not repost JST credentials on a redirect or switch to PHP", async () => {
+    for (const location of [
+      "/check.jst",
+      "/check.php",
+      "http://other.test/check.jst",
+    ]) {
+      const requests: SeenRequest[] = [];
+      const client = new GatewayClient(
+        "http://router.test",
+        "u",
+        "p",
+        1000,
+        async (url, init) => {
+          const request = seen(url, init);
+          requests.push(request);
+          return request.path === "/"
+            ? response(
+                '<form action="/check.jst" method="post"><input name="username"><input name="password"></form>',
+              )
+            : responseAt(url, "", 307, { location });
+        },
+      );
+      await assert.rejects(client.network(), { code: "http_failed" });
+      assert.deepEqual(
+        requests.map((request) => request.path),
+        ["/", "/check.jst"],
+      );
+    }
+  });
+
   it("submits the existing login POST, follows its same-origin 302, and reuses the cookie jar", async () => {
     const requests: SeenRequest[] = [];
     const client = new GatewayClient(
@@ -117,7 +265,7 @@ describe("GatewayClient", () => {
     ): Promise<Response> => {
       const request = seen(url, init);
       requests.push(request);
-      if (request.path === "/") return response("<html>router</html>");
+      if (request.path === "/") return response(phpLoginForm);
       if (request.path === "/check.php") {
         loginPosts += 1;
         return responseAt(url, "", 302, {
@@ -161,7 +309,7 @@ describe("GatewayClient", () => {
       init?: RequestInit,
     ): Promise<Response> => {
       const request = seen(url, init);
-      if (request.path === "/") return response("<html>router</html>");
+      if (request.path === "/") return response(phpLoginForm);
       if (request.path === "/check.php") {
         loginPosts += 1;
         return response('<a href="home_loggedout.php">continue</a>');
@@ -199,7 +347,7 @@ describe("GatewayClient", () => {
     ): Promise<Response> => {
       const request = seen(url, init);
       requests.push(request);
-      if (request.path === "/") return response("<html>router</html>");
+      if (request.path === "/") return response(phpLoginForm);
       if (request.path === "/check.php") return response(guard);
       return response("unexpected", 200);
     };
@@ -234,7 +382,7 @@ describe("GatewayClient", () => {
     ): Promise<Response> => {
       const request = seen(url, init);
       requests.push(request);
-      if (request.path === "/") return response("<html>router</html>");
+      if (request.path === "/") return response(phpLoginForm);
       if (request.path === "/check.php") {
         loginPosts += 1;
         return response('<a href="home_loggedout.php">Logout</a>');
@@ -273,7 +421,7 @@ describe("GatewayClient", () => {
     ): Promise<Response> => {
       const request = seen(url, init);
       requests.push(request);
-      if (request.path === "/") return response("<html>router portal</html>");
+      if (request.path === "/") return response(phpLoginForm);
       if (request.path === "/check.php")
         return response('<script>location.href="/index.php"</script>');
       return response("unexpected", 200);
@@ -319,7 +467,7 @@ describe("GatewayClient", () => {
       ): Promise<Response> => {
         const request = seen(url, init);
         requests.push(request);
-        if (request.path === "/") return response("<html>router</html>");
+        if (request.path === "/") return response(phpLoginForm);
         if (request.path === "/check.php")
           return responseAt(url, "", status, { location });
         return response("unexpected destination response");
@@ -355,7 +503,7 @@ describe("GatewayClient", () => {
     ): Promise<Response> => {
       const request = seen(url, init);
       requests.push(request);
-      if (request.path === "/") return response("<html>router</html>");
+      if (request.path === "/") return response(phpLoginForm);
       if (request.path === "/check.php")
         return response('<a href="home_loggedout.php">Logout</a>');
       if (request.path === "/network_setup.php")
@@ -455,7 +603,7 @@ describe("GatewayClient", () => {
       init?: RequestInit,
     ): Promise<Response> => {
       const path = new URL(String(url)).pathname;
-      if (path === "/") return response("<html>router</html>");
+      if (path === "/") return response(phpLoginForm);
       if (path === "/check.php")
         return response('<a href="home_loggedout.php">Logout</a>');
       if (path === "/network_setup.php") {

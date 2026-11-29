@@ -32,6 +32,85 @@ function assertBoundedErrors(errors: Record<string, GroupErrorCode>) {
 }
 
 describe("parseNetwork", () => {
+  it("reads the XB7 channel tables without treating placeholders as channels", () => {
+    const table = (title: string, rows: string[][]) =>
+      '<div class="module"><table class="data"><thead><tr><th>' +
+      title +
+      "</th></tr></thead><tbody>" +
+      rows
+        .map(
+          (row) =>
+            "<tr>" +
+            row.map((value) => "<td>" + value + "</td>").join("") +
+            "</tr>",
+        )
+        .join("") +
+      "</tbody></table></div>";
+    const result = parseNetwork(
+      "<h1>Gateway &gt; Connection &gt; XFINITY Network</h1>" +
+        '<div class="module forms"><h2>XFINITY Network</h2>' +
+        '<div class="form-row"><label class="readonlyLabel">Internet:</label><span class="value">Active</span></div>' +
+        '<div class="form-row"><label class="readonlyLabel">System Uptime:</label><span class="value">0 days 0h: 51m: 51s</span></div></div>' +
+        table("Downstream", [
+          ["Channel ID", "44", "0", "193"],
+          ["Lock Status", "Locked", "", "Locked"],
+          ["Frequency", "675000000", "", "959800000"],
+          ["SNR", "40.5", "", "39.77 dB"],
+          ["Power Level", "6.75", "", "0.6 dBmV"],
+          ["Modulation", "QAM256", "", "OFDM"],
+        ]) +
+        table("Upstream", [
+          ["Channel ID", "2", "41"],
+          ["Lock Status", "Locked", "Locked"],
+          ["Frequency", "22800000", "39900000-84275000"],
+          ["Power Level", "39.5", "49.7"],
+          ["Modulation", "64QAM", "OFDMA"],
+        ]) +
+        table("CM Error Codewords", [
+          ["Channel ID", "44", "0"],
+          ["Unerrored Codewords", "9007199254740993", "0"],
+          ["Correctable Codewords", "7", "0"],
+          ["Uncorrectable Codewords", "2", "0"],
+        ]),
+    );
+    assert.equal(result.channelIdLabels, true);
+    assert.equal(result.uptimeSeconds, 3111);
+    assert.deepEqual(result.downstream, [
+      {
+        slot: 44,
+        locked: true,
+        frequencyMHz: 675,
+        snrDb: 40.5,
+        powerDbmv: 6.75,
+        modulation: "QAM256",
+      },
+      {
+        slot: 193,
+        locked: true,
+        frequencyMHz: 959.8,
+        snrDb: 39.77,
+        powerDbmv: 0.6,
+        modulation: "OFDM",
+      },
+    ]);
+    assert.deepEqual(result.upstream?.[1], {
+      slot: 41,
+      locked: true,
+      frequencyMHz: null,
+      snrDb: null,
+      powerDbmv: 49.7,
+      modulation: "OFDMA",
+    });
+    assert.deepEqual(result.codewords, [
+      {
+        slot: 44,
+        unerrored: "9007199254740993",
+        correctable: "7",
+        uncorrectable: "2",
+      },
+    ]);
+  });
+
   it("parses captured channels and preserves displayed UI slot positions", () => {
     const result = parseNetwork(network);
     assert.equal(result.internetActive, true);
@@ -326,6 +405,18 @@ describe("parseHardware", () => {
 });
 
 describe("parseLan", () => {
+  it("ignores writable controls alongside the read-only port fields", () => {
+    const $ = cheerio.load(fixture("lan.html"));
+    const expected = parseLan($.html()).ports;
+    $("div.module.forms")
+      .first()
+      .append(
+        '<div class="form-row"><label for="sample">Option</label><input type="checkbox" id="sample"></div>',
+      );
+    assert.ok(expected);
+    assert.deepEqual(parseLan($.html()).ports, expected);
+  });
+
   const lanHtml = fixture("lan.html");
 
   it("reports incomplete LAN enumeration as unavailable with a quality code", () => {

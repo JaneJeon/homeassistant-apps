@@ -68,15 +68,18 @@ class SimulatedLine implements StreamTransport {
     this.downloads++;
     if (this.failWith) throw this.failWith;
     let left = bytes;
+    let previousMs = this.now();
     while (left > 0) {
       await wait(5, signal);
-      // Two connections share the line.
+      // Two connections share the line, even when the timer wakes up late.
+      const atMs = this.now();
       const count = Math.min(
         left,
-        (this.rateAt("down", this.now() - this.t0) * 5) / 2,
+        (this.rateAt("down", atMs - this.t0) * (atMs - previousMs)) / 2,
       );
+      previousMs = atMs;
       left -= count;
-      onBytes(count, this.now());
+      onBytes(count, atMs);
     }
   }
   async upload(bytes: number, signal: AbortSignal): Promise<UploadTiming> {
@@ -84,9 +87,12 @@ class SimulatedLine implements StreamTransport {
     if (this.failWith) throw this.failWith;
     const startMs = this.now();
     let left = bytes;
+    let previousMs = startMs;
     while (left > 0) {
       await wait(5, signal);
-      left -= (this.rateAt("up", this.now() - this.t0) * 5) / 2;
+      const atMs = this.now();
+      left -= (this.rateAt("up", atMs - this.t0) * (atMs - previousMs)) / 2;
+      previousMs = atMs;
     }
     return { startMs, endMs: this.now() };
   }

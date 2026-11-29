@@ -1,7 +1,7 @@
-# XB3 Telemetry
+# Comcast Gateway Telemetry
 
 This app records individual IPv4 probe outcomes and passive observations from
-the ARRIS TG1682P admin portal. VictoriaMetrics stores counters, gauges and RTT
+the ARRIS TG1682P (XB3) and TG4482A (XB7) admin portals. VictoriaMetrics stores counters, gauges and RTT
 histograms. The existing Vector → VictoriaLogs path stores raw probe outcomes,
 gateway snapshots and retrieval brackets. It also runs scheduled and requested
 download/upload speed tests against Cloudflare. It changes no gateway settings or
@@ -223,14 +223,16 @@ Prometheus labels.
 | Probe results    | `xb3_probe_outcomes_total{mode,target,outcome}`, launch/schedule counters and RTT histogram; counters preserve short changes between scrapes |
 | Recorder quality | Per-target last completion, scheduler lag, maximum launch gap, in-flight count, live worker state and local output-drop counter              |
 | Gateway quality  | `xb3_collection_success`, original last-success time, page age, page sequence, worker state, cooldown and skipped slots                      |
-| RF               | Lock, frequency Hz, power dBmV, downstream SNR and modulation at displayed UI positions                                                      |
+| RF               | Lock, frequency Hz, power dBmV, downstream SNR and modulation per channel                                                                    |
 | Codewords        | `xb3_downstream_codewords_total{slot,kind}`; raw cumulative totals, not IP packet-loss percentages                                           |
 | Hardware         | Positive uptime, four Ethernet states/rates, reported DRAM/flash values and nonempty model/software metadata                                 |
 
-RF and codeword slots are UI positions, not actual DOCSIS channel IDs. Their
-tables are fetched separately and physical-channel correspondence is unverified.
-Decreases can be resets or rollover. Use VictoriaMetrics for rates and qualify
-windows with decreases or RF slot changes. Corrected errors are recovered errors.
+On XB3, the slot label records a position in each table. On XB7,
+`slot_type="channel_id"` identifies the modem's DOCSIS channel ID and keeps
+these samples distinct from XB3 UI positions. OFDMA frequency ranges have no
+single-frequency sample. The portal can omit codewords for some linked
+channels. Decreases can be resets or rollover. Corrected errors are recovered
+errors.
 
 The portal sometimes returns RF alongside blank metadata and false-zero uptime
 or capacity. Groups are validated independently. The Internet flag is only a UI
@@ -307,8 +309,10 @@ JSON result; it needs no gateway password.
 `XB3_NETWORK_INTERVAL_SECONDS` accepts 20 or 60.
 `XB3_SPEEDTEST_INTERVAL_MINUTES` accepts 0, 15, 30 or 60. Existing URL, username, log mode,
 log interval, listen host/port and options-file environment overrides remain.
-Fixtures preserve sanitized complete and partial TG1682P interface structures.
-This implementation targets that observed PHP interface, not every XB3 model.
+The portal and RF profiles live under `src/models/xb3` and `src/models/xb7`.
+They are checked against the TG1682P PHP and TG4482A JST interfaces. The app's
+Home Assistant slug, image name and metric prefix stay `xb3-telemetry` or
+`xb3_` so installed options and existing dashboards carry across the update.
 
 Sources: [HA extra scrape files](https://github.com/VictoriaMetrics-Community/homeassistant-addon-victoriametrics/blob/main/victoria-metrics/prometheus.tpl),
 [network rendering](https://github.com/rdkcentral/webui/blob/dd9ad14f97bec8dc94fc45045c9b86d3e0869b38/source/Styles/xb3/code/network_setup.php),
