@@ -298,7 +298,7 @@ context. It does not prove that a real WAN loss or RF excursion happened.
 
 ## Development
 
-Use Node 22.22.2 or newer. From `rootfs/opt/xb3-telemetry`, run `npm ci
+Use Node 22.22.2 or newer. From `rootfs/opt/comcast-gateway-telemetry`, run `npm ci
 --ignore-scripts`, `npm test` and `npm run build`. The Docker build also checks
 types and tests. `XB3_PASSWORD` supplies the secret for local runs. `--once`
 prints one portal collection and `--logs-once` retrieves the configured log
