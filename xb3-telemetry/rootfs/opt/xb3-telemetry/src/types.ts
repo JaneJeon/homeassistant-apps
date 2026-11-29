@@ -22,6 +22,7 @@ export interface CodewordSlot {
 }
 
 export interface NetworkSnapshot {
+  channelIdLabels?: true;
   gatewayTimeRaw: string | null;
   uptimeSeconds: number | null;
   internetActive: boolean | null;

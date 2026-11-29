@@ -194,6 +194,9 @@ export class Metrics {
 
     const network = collection.network.data;
     const netAt = collection.network.observedAtSeconds;
+    const channelLabels: Record<string, string> = network?.channelIdLabels
+      ? { slot_type: "channel_id" }
+      : {};
     const rf = (direction: string, channels: Channel[] | null | undefined) => {
       quality(
         direction,
@@ -211,17 +214,17 @@ export class Metrics {
         { direction },
       );
       for (const channel of channels) {
-        const labels = { direction, slot: channel.slot };
+        const labels = { ...channelLabels, direction, slot: channel.slot };
         gauge(
           "xb3_channel_locked",
-          "Gateway-reported lock state. Slot is a visible UI position, not a DOCSIS channel ID.",
+          "Gateway-reported lock state. Slot is a UI position unless labeled as a DOCSIS channel ID.",
           Number(channel.locked),
           labels,
         );
         if (channel.frequencyMHz !== null)
           gauge(
             "xb3_channel_frequency_hertz",
-            "RF frequency at the current UI slot.",
+            "RF frequency for this channel when the gateway supplies a single frequency.",
             channel.frequencyMHz * 1e6,
             labels,
           );
@@ -237,12 +240,12 @@ export class Metrics {
             "xb3_downstream_snr_db",
             "Downstream signal-to-noise reading reported by the gateway.",
             channel.snrDb,
-            { slot: channel.slot },
+            { ...channelLabels, slot: channel.slot },
           );
         if (channel.modulation)
           gauge(
             "xb3_channel_modulation_info",
-            "Modulation string reported at the current RF UI slot.",
+            "Modulation the gateway reports for this channel.",
             1,
             { ...labels, modulation: channel.modulation },
           );
@@ -264,10 +267,10 @@ export class Metrics {
       ] as const) {
         out.add(
           "xb3_downstream_codewords_total",
-          "Raw gateway cumulative counts by codeword UI slot. Decreases and slot changes require care when interpreting rates.",
+          "Raw gateway cumulative codewords by UI slot or labeled DOCSIS channel ID.",
           "counter",
           slot[kind],
-          { slot: slot.slot, kind },
+          { ...channelLabels, slot: slot.slot, kind },
         );
       }
     }

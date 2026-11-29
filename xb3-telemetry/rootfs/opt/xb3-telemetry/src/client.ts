@@ -1,4 +1,8 @@
+import { load } from "cheerio";
 import makeFetchCookie from "fetch-cookie";
+import type { GatewayPortal } from "./models/portal.js";
+import { xb3Portal } from "./models/xb3/portal.js";
+import { xb7Portal } from "./models/xb7/portal.js";
 
 export type LogKind = "system" | "event" | "firewall";
 export class GatewayError extends Error {
@@ -16,22 +20,59 @@ export class GatewayError extends Error {
   }
 }
 
-const isLogin = (body: string) =>
-  /<title[^>]*>\s*Login\b|<input\b[^>]*(?:name|id)=["']password["']|alert\(\s*["']Please\s+Login\s+First!["']\s*\)|location(?:\.href)?\s*=\s*["'](?:\.\.\/)*\/?index\.php/i.test(
-    body,
+const gatewayPortals = [xb3Portal, xb7Portal];
+type DiagnosticPage = keyof GatewayPortal["pages"];
+
+function isLogin(body: string): boolean {
+  if (
+    /<title[^>]*>\s*Login\b|<input\b[^>]*(?:name|id)=["']password["']|alert\(\s*["']Please\s+Login\s+First!["']\s*\)/i.test(
+      body,
+    )
+  )
+    return true;
+  const redirects = body.matchAll(
+    /location(?:\.href)?\s*=\s*["'](?:\.\.\/)*\/?([^"'?#]+)(?=["'?#])/gi,
   );
-const authenticatedPage = (body: string) =>
-  /<a\b[^>]*href=["']\/?home_loggedout\.php["']/i.test(body);
-const readPaths = new Set([
-  "/",
-  "/index.php",
-  "/at_a_glance.php",
-  "/home_loggedout.php",
-  "/network_setup.php",
-  "/hardware.php",
-  "/lan.php",
-  "/troubleshooting_logs.php",
-]);
+  for (const [, redirect] of redirects) {
+    if (
+      gatewayPortals.some(
+        ({ loginPage }) => loginPage.slice(1) === redirect?.toLowerCase(),
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
+function loginPortal(body: string): GatewayPortal {
+  const $ = load(body);
+  const forms = $("form").filter(
+    (_, form) => $(form).find('input[name="password"]').length > 0,
+  );
+  if (
+    forms.length === 1 &&
+    forms.attr("method")?.toLowerCase() === "post" &&
+    forms.find('input[name="username"]').length === 1 &&
+    forms.find('input[name="password"]').length === 1
+  ) {
+    const action = forms.attr("action");
+    const portal = gatewayPortals.find(
+      ({ login }) => action === login || action === login.slice(1),
+    );
+    if (portal) return portal;
+  }
+  throw new GatewayError("auth_failed");
+}
+
+function authenticatedPage(body: string, portal: GatewayPortal): boolean {
+  const $ = load(body);
+  return $("a[href]")
+    .toArray()
+    .some((anchor) => {
+      const href = $(anchor).attr("href");
+      return href === portal.logout || href === portal.logout.slice(1);
+    });
+}
 
 /** Deliberately exposes only diagnostic reads and the existing sign-in flow. */
 export class GatewayClient {
@@ -41,6 +82,7 @@ export class GatewayClient {
     init?: RequestInit,
   ) => Promise<Response>;
   private authenticated = false;
+  private portal = xb3Portal;
   private loginFailures = 0;
   private loginAllowedAt = 0;
   readonly origin: string;
@@ -68,44 +110,37 @@ export class GatewayClient {
 
   private async request(
     path: string,
-    body?: URLSearchParams,
+    params?: URLSearchParams,
     timeoutMs = this.timeoutMs,
     parentSignal?: AbortSignal,
   ): Promise<string> {
-    const allowed = [
-      "/",
-      "/check.php",
-      "/network_setup.php",
-      "/hardware.php",
-      "/lan.php",
-      "/troubleshooting_logs.php",
-      "/actionHandler/ajax_troubleshooting_logs.php",
-    ];
-    if (
-      !allowed.includes(path) ||
-      (body &&
-        ![
-          "/check.php",
-          "/actionHandler/ajax_troubleshooting_logs.php",
-        ].includes(path))
-    )
-      throw new Error("Endpoint not permitted");
+    const portal = this.portal;
+    const allowed = params
+      ? [portal.login, portal.logQuery]
+      : ["/", ...Object.values(portal.pages)];
+    if (!allowed.includes(path)) throw new Error("Endpoint not permitted");
     let url = new URL(path, this.origin);
-    let method = body ? "POST" : "GET";
+    const logQuery = path === portal.logQuery;
+    const queryLog = logQuery && !!portal.logPageToken;
+    if (queryLog && params) url.search = params.toString();
+    let method = params && !queryLog ? "POST" : "GET";
     const headers: Record<string, string> = {
       Accept: "text/html,application/json",
       Referer: this.origin + "/",
       "User-Agent": "xb3-telemetry/0.1",
     };
-    if (body) headers["Content-Type"] = "application/x-www-form-urlencoded";
-    if (path.includes("ajax_troubleshooting_logs")) {
-      const csrf = (await this.jar.getCookies(this.origin)).find(
-        (c) => c.key === "csrfp_token",
-      );
-      if (!csrf) throw new GatewayError("auth_failed");
-      headers.csrfp_token = csrf.value;
+    if (method === "POST")
+      headers["Content-Type"] = "application/x-www-form-urlencoded";
+    if (logQuery) {
+      if (!queryLog) {
+        const csrf = (await this.jar.getCookies(this.origin)).find(
+          (c) => c.key === "csrfp_token",
+        );
+        if (!csrf) throw new GatewayError("auth_failed");
+        headers.csrfp_token = csrf.value;
+      }
       headers["X-Requested-With"] = "XMLHttpRequest";
-      headers.Referer = this.origin + "/troubleshooting_logs.php";
+      headers.Referer = this.origin + portal.pages.logs;
     }
     const signal = AbortSignal.any([
       AbortSignal.timeout(timeoutMs),
@@ -116,14 +151,14 @@ export class GatewayClient {
         const response = await this.fetcher(url, {
           method,
           headers,
-          body: method === "POST" ? body : undefined,
+          body: method === "POST" ? params : undefined,
           redirect: "manual",
           signal,
         });
         if ([301, 302, 303, 307, 308].includes(response.status)) {
           const location = response.headers.get("location");
           await response.body?.cancel();
-          if (!location) throw new GatewayError("http_failed");
+          if (!location || url.search) throw new GatewayError("http_failed");
           const next = new URL(location, url);
           const nextMethod = [301, 302, 303].includes(response.status)
             ? "GET"
@@ -136,10 +171,16 @@ export class GatewayClient {
             next.hash
           )
             throw new GatewayError("http_failed");
-          if (nextMethod === "GET" && !readPaths.has(next.pathname))
-            throw new GatewayError("http_failed");
-          // A 307/308 must never replay credentials or a query to another path.
-          if (nextMethod === "POST" && next.pathname !== url.pathname)
+          const portals = path === "/" ? gatewayPortals : [portal];
+          const readAllowed =
+            next.pathname === "/" ||
+            portals.some(({ loginPage, landing, logout, pages }) =>
+              [loginPage, landing, logout, ...Object.values(pages)].includes(
+                next.pathname,
+              ),
+            );
+          // Never replay credentials or log queries on a 307/308.
+          if (nextMethod === "POST" || !readAllowed)
             throw new GatewayError("http_failed");
           url = next;
           method = nextMethod;
@@ -183,17 +224,26 @@ export class GatewayClient {
     this.authenticated = false;
     await this.jar.removeAllCookies();
     try {
-      await this.request("/", undefined, this.timeoutMs, signal);
-      const result = await this.request(
-        "/check.php",
-        new URLSearchParams({
-          username: this.username,
-          password: this.password,
-        }),
+      const loginPage = await this.request(
+        "/",
+        undefined,
         this.timeoutMs,
         signal,
       );
-      if (isLogin(result) || !authenticatedPage(result))
+      const portal = loginPortal(loginPage);
+      this.portal = portal;
+      const credentials = new URLSearchParams({
+        ...portal.loginFields,
+        username: this.username,
+        password: this.password,
+      });
+      const result = await this.request(
+        portal.login,
+        credentials,
+        this.timeoutMs,
+        signal,
+      );
+      if (isLogin(result) || !authenticatedPage(result, portal))
         throw new GatewayError("auth_failed");
       this.authenticated = true;
       this.loginFailures = 0;
@@ -209,31 +259,39 @@ export class GatewayClient {
     }
   }
 
-  private async read(path: string, signal?: AbortSignal): Promise<string> {
+  private async read(
+    page: DiagnosticPage,
+    signal?: AbortSignal,
+  ): Promise<string> {
     if (!this.authenticated) await this.login(signal);
     let result: string;
     try {
-      result = await this.request(path, undefined, this.timeoutMs, signal);
+      result = await this.request(
+        this.portal.pages[page],
+        undefined,
+        this.timeoutMs,
+        signal,
+      );
     } catch (error) {
       if (!(error instanceof GatewayError) || error.code !== "auth_failed")
         throw error;
       await this.login(signal);
-      return this.afterReauthentication(path, signal);
+      return this.afterReauthentication(page, signal);
     }
     if (isLogin(result)) {
       await this.login(signal); // One bounded recovery for recognizable session loss.
-      return this.afterReauthentication(path, signal);
+      return this.afterReauthentication(page, signal);
     }
     return result;
   }
 
   private async afterReauthentication(
-    path: string,
+    page: DiagnosticPage,
     signal?: AbortSignal,
   ): Promise<string> {
     try {
       const result = await this.request(
-        path,
+        this.portal.pages[page],
         undefined,
         this.timeoutMs,
         signal,
@@ -250,13 +308,13 @@ export class GatewayClient {
   }
 
   network(signal?: AbortSignal): Promise<string> {
-    return this.read("/network_setup.php", signal);
+    return this.read("network", signal);
   }
   hardware(signal?: AbortSignal): Promise<string> {
-    return this.read("/hardware.php", signal);
+    return this.read("hardware", signal);
   }
   lan(signal?: AbortSignal): Promise<string> {
-    return this.read("/lan.php", signal);
+    return this.read("lan", signal);
   }
 
   async logs(
@@ -269,10 +327,16 @@ export class GatewayClient {
       | "Last 90 days" = "Today",
     timeoutMs = 30_000,
   ): Promise<string> {
-    await this.read("/troubleshooting_logs.php");
+    const page = await this.read("logs");
+    const params = new URLSearchParams({ mode: kind, timef: timeFrame });
+    if (this.portal.logPageToken) {
+      const token = this.portal.logPageToken(page);
+      if (!token) throw new GatewayError("auth_failed");
+      params.set("csrfp_token", token);
+    }
     const result = await this.request(
-      "/actionHandler/ajax_troubleshooting_logs.php",
-      new URLSearchParams({ mode: kind, timef: timeFrame }),
+      this.portal.logQuery,
+      params,
       timeoutMs,
     );
     // Treat JSON log text as data even if a message happens to quote a login

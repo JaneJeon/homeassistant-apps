@@ -1,9 +1,22 @@
 import * as cheerio from "cheerio";
 import type { Cheerio, CheerioAPI } from "cheerio";
 import type { AnyNode } from "domhandler";
+import { parseXb3Channels, parseXb3Codewords } from "./models/xb3/rf.js";
+import {
+  hasChannelIdRow,
+  parseXb7Channels,
+  parseXb7Codewords,
+  xb7Table,
+} from "./models/xb7/rf.js";
+import {
+  ParseFailure,
+  fail,
+  number,
+  required,
+  text,
+  unitNumber,
+} from "./parsing.js";
 import type {
-  Channel,
-  CodewordSlot,
   GatewayLog,
   GroupErrorCode,
   HardwareSnapshot,
@@ -12,37 +25,7 @@ import type {
   NetworkSnapshot,
 } from "./types.js";
 
-class ParseFailure extends Error {
-  constructor(readonly code: GroupErrorCode) {
-    super(code);
-  }
-}
-
 type Rows = Map<string, string>;
-type ChannelRows = Map<string, string[]>;
-
-function fail(code: GroupErrorCode): never {
-  throw new ParseFailure(code);
-}
-
-function text(el: Cheerio<AnyNode>): string {
-  return el.text().replace(/\s+/g, " ").trim();
-}
-
-function required(value: string | undefined): string {
-  const clean = value?.trim();
-  if (!clean) fail("missing_field");
-  return clean;
-}
-
-function number(value: string): number {
-  const clean = value.trim();
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(clean)) fail("invalid_value");
-  const parsed = Number(clean);
-  if (!Number.isFinite(parsed)) fail("invalid_value");
-  return parsed;
-}
-
 function logNumber(value: string, label: string): number {
   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.trim())) {
     throw new Error(`Invalid number for ${label}: ${value}`);
@@ -53,23 +36,20 @@ function logNumber(value: string, label: string): number {
   return parsed;
 }
 
-function counter(value: string): string {
-  const clean = value.trim();
-  if (!/^\d+$/.test(clean)) fail("invalid_value");
-  return clean;
-}
-
 function labelOf($: CheerioAPI, row: AnyNode): string {
   return text($(row).find(".readonlyLabel").first()).replace(/:\s*$/, "");
 }
 
 function readRows($: CheerioAPI, module: Cheerio<AnyNode>): Rows {
   const rows: Rows = new Map();
-  module.find(".form-row").each((_, row) => {
-    const label = labelOf($, row);
-    if (!label || rows.has(label)) fail("invalid_schema");
-    rows.set(label, text($(row).find(".value").first()));
-  });
+  module
+    .find(".form-row")
+    .has(".readonlyLabel")
+    .each((_, row) => {
+      const label = labelOf($, row);
+      if (!label || rows.has(label)) fail("invalid_schema");
+      rows.set(label, text($(row).find(".value").first()));
+    });
   return rows;
 }
 
@@ -121,14 +101,6 @@ function uptimeSeconds(raw: string): number {
   return result;
 }
 
-function unitNumber(raw: string, unit: string): number {
-  const match = raw.match(
-    new RegExp(`^([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))\\s*${unit}$`, "i"),
-  );
-  if (!match) fail("invalid_value");
-  return number(required(match[1]));
-}
-
 function memory(raw: string): { amount: number; unit: string } {
   const match = raw.match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+([A-Za-z]+)$/);
   if (!match) fail("invalid_value");
@@ -147,104 +119,6 @@ function attempt<T>(
       error instanceof ParseFailure ? error.code : "invalid_schema";
     return null;
   }
-}
-
-function channelRows(
-  $: CheerioAPI,
-  selector: string,
-  count: number,
-): ChannelRows {
-  const tables = $(selector);
-  if (tables.length === 0) fail("missing_section");
-  if (tables.length !== 1) fail("invalid_schema");
-  const rows: ChannelRows = new Map();
-  tables.find("tbody tr").each((_, row) => {
-    const cells = $(row).children("th,td");
-    if (cells.length < 2) fail("invalid_schema");
-    const label = text(cells.first());
-    if (!label || rows.has(label)) fail("invalid_schema");
-    const values = cells
-      .slice(1)
-      .toArray()
-      .map((cell) => text($(cell)));
-    if (values.length !== count) fail("invalid_schema");
-    rows.set(label, values);
-  });
-  return rows;
-}
-
-function channelRow(rows: ChannelRows, label: string, count: number): string[] {
-  const values = rows.get(label);
-  if (!values) fail("invalid_schema");
-  if (values.length !== count) fail("invalid_schema");
-  return values;
-}
-
-function cell(values: string[], index: number): string {
-  const value = values[index];
-  if (value === undefined) fail("invalid_schema");
-  return value;
-}
-
-function channelNumber(
-  raw: string,
-  unit: string,
-  locked: boolean,
-): number | null {
-  if (!raw.trim()) {
-    if (locked) fail("missing_field");
-    return null;
-  }
-  const value = unitNumber(raw, unit);
-  if (unit === "MHz" && value <= 0) fail("nonpositive_value");
-  return value;
-}
-
-function parseChannels(
-  $: CheerioAPI,
-  selector: string,
-  slots: number,
-  downstream: boolean,
-): Channel[] {
-  const rows = channelRows($, selector, slots);
-  const indexes = channelRow(rows, "Index", slots);
-  const locks = channelRow(rows, "Lock Status", slots);
-  const frequencies = channelRow(rows, "Frequency", slots);
-  const powers = channelRow(rows, "Power Level", slots);
-  const modulations = channelRow(rows, "Modulation", slots);
-  const snrs = downstream ? channelRow(rows, "SNR", slots) : null;
-
-  return Array.from({ length: slots }, (_, i) => {
-    const slot = number(cell(indexes, i));
-    if (slot !== i + 1) fail("invalid_schema");
-    const lock = cell(locks, i);
-    if (lock !== "Locked" && lock !== "Not Locked") fail("invalid_value");
-    const locked = lock === "Locked";
-    const modulation = cell(modulations, i) || null;
-    if (locked && !modulation) fail("missing_field");
-    const channel: Channel = {
-      slot,
-      locked,
-      frequencyMHz: channelNumber(cell(frequencies, i), "MHz", locked),
-      snrDb: snrs ? channelNumber(cell(snrs, i), "dB", locked) : null,
-      powerDbmv: channelNumber(cell(powers, i), "dBmV", locked),
-      modulation,
-    };
-    return channel;
-  });
-}
-
-function parseCodewords($: CheerioAPI): CodewordSlot[] {
-  const rows = channelRows($, ".module.div_code table.data", 32);
-  const unerrored = channelRow(rows, "Unerrored Codewords", 32);
-  const correctable = channelRow(rows, "Correctable Codewords", 32);
-  const uncorrectable = channelRow(rows, "Uncorrectable Codewords", 32);
-  return Array.from({ length: 32 }, (_, i) => ({
-    slot: i + 1,
-    unerrored: counter(cell(unerrored, i)),
-    correctable: counter(cell(correctable, i)),
-    uncorrectable: counter(cell(uncorrectable, i)),
-  }));
 }
 
 function hasGatewayConnectionPage($: CheerioAPI): boolean {
@@ -292,15 +166,28 @@ export function parseNetwork(html: string): NetworkSnapshot {
       field(modemRows, "HW Version"),
     ),
   };
+  const xb7Down = xb7Table($, "Downstream");
+  const xb7Up = xb7Table($, "Upstream");
+  const xb7Errors = xb7Table($, "CM Error Codewords");
+  const usesChannelIds =
+    modem.model === "TG4482A" ||
+    [xb7Down, xb7Up, xb7Errors].some((table) => hasChannelIdRow($, table));
   const downstream = attempt(groupErrors, "downstream", () =>
-    parseChannels($, ".module.div_down table.data", 32, true),
+    usesChannelIds
+      ? parseXb7Channels($, xb7Down, true)
+      : parseXb3Channels($, ".module.div_down table.data", 32, true),
   );
   const upstream = attempt(groupErrors, "upstream", () =>
-    parseChannels($, ".module.div_up table.data", 8, false),
+    usesChannelIds
+      ? parseXb7Channels($, xb7Up, false)
+      : parseXb3Channels($, ".module.div_up table.data", 8, false),
   );
-  const codewords = attempt(groupErrors, "codewords", () => parseCodewords($));
+  const codewords = attempt(groupErrors, "codewords", () =>
+    usesChannelIds ? parseXb7Codewords($, xb7Errors) : parseXb3Codewords($),
+  );
 
   return {
+    ...(usesChannelIds ? { channelIdLabels: true } : {}),
     gatewayTimeRaw,
     uptimeSeconds: uptimeValue,
     internetActive,
