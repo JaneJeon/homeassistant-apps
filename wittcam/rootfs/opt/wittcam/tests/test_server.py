@@ -16,6 +16,7 @@ from astral import Observer
 from PIL import Image
 
 from archive import ArchiveError
+from recorder import ArchiveUnavailable
 from server import Options, _RECORDER, _export_range, create_app
 
 
@@ -115,6 +116,8 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
             "/v1/settings",
             "/v1/snapshot",
             "/v1/exports",
+            "/v1/days",
+            "/v1/calendar-exports",
         ):
             async with self.app_client.get(path) as response:
                 self.assertEqual(response.status, 401)
@@ -125,6 +128,8 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
             ("PUT", "/v1/settings"),
             ("GET", "/v1/snapshot"),
             ("POST", "/v1/exports"),
+            ("GET", "/v1/days"),
+            ("POST", "/v1/calendar-exports"),
         ):
             async with self.app_client.request(
                 method, path, headers=self.authorized
@@ -144,6 +149,120 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
         self.prepare.assert_called_once_with(self.work)
         self.assertEqual(self.camera.requests, [])
         self.assertFalse(self.media.exists())
+
+    async def test_calendar_days_and_exports(self):
+        app = await self.start_app(self.options)
+        recorder = app[_RECORDER]
+        await recorder.maintenance_task
+        archive = await recorder._get_archive()
+        today = datetime.now(self.zone).date()
+        first, last = today - timedelta(days=2), today
+        self.daylight.side_effect = lambda observer, day, zone: (
+            datetime.combine(day, datetime.min.time(), zone) + timedelta(hours=6),
+            datetime.combine(day, datetime.min.time(), zone) + timedelta(hours=18),
+        )
+
+        def frame(day, hour):
+            archive.store_frame(
+                datetime.combine(day, datetime.min.time(), self.zone)
+                + timedelta(hours=hour),
+                b"jpeg",
+            )
+
+        frame(first, 12)
+        frame(first, 13)
+        frame(last, 12)
+        frame(today - timedelta(days=1), 1)
+        frame(today - timedelta(days=366), 12)
+        frame(today + timedelta(days=1), 12)
+        async with self.app_client.get("/v1/days", headers=self.authorized) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(
+                await response.json(),
+                {
+                    "timezone": self.zone.key,
+                    "days": {first.isoformat(): 2, last.isoformat(): 1},
+                },
+            )
+
+        for data in (
+            {},
+            {"start_date": first.isoformat()},
+            {"start_date": last.isoformat(), "end_date": first.isoformat()},
+            {"start_date": first.isoformat(), "end_date": last.isoformat(), "daily": 1},
+            {
+                "start_date": first.isoformat(),
+                "end_date": last.isoformat(),
+                "start_time": "12:00",
+            },
+            {
+                "start_date": first.isoformat(),
+                "end_date": (today - timedelta(days=1)).isoformat(),
+            },
+        ):
+            async with self.app_client.post(
+                "/v1/calendar-exports", headers=self.authorized, json=data
+            ) as response:
+                self.assertEqual(response.status, 400, data)
+        self.assertIsNone(recorder.export_task)
+        data = {
+            "start_date": first.isoformat(),
+            "end_date": last.isoformat(),
+            "daily": True,
+        }
+        started, release = asyncio.Event(), Event()
+        loop = asyncio.get_running_loop()
+
+        def render(start, end, *, daily):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(5)
+            return 2
+
+        with patch.object(archive, "render_range", side_effect=render):
+            try:
+                async with self.app_client.post(
+                    "/v1/calendar-exports", headers=self.authorized, json=data
+                ) as response:
+                    self.assertEqual(response.status, 202)
+                await asyncio.wait_for(started.wait(), 2)
+                async with self.app_client.post(
+                    "/v1/calendar-exports", headers=self.authorized, json=data
+                ) as response:
+                    self.assertEqual(response.status, 409)
+            finally:
+                release.set()
+            await recorder.export_task
+            data["end_date"] = data["start_date"]
+            async with self.app_client.post(
+                "/v1/calendar-exports", headers=self.authorized, json=data
+            ) as response:
+                self.assertEqual(response.status, 202)
+            await recorder.export_task
+        for path in (archive.originals / first.isoformat()).iterdir():
+            path.unlink()
+        async with self.app_client.post(
+            "/v1/calendar-exports", headers=self.authorized, json=data
+        ) as response:
+            self.assertEqual(response.status, 400)
+
+    async def test_calendar_unavailable_archive(self):
+        app = await self.start_app(self.options)
+        recorder = app[_RECORDER]
+        await recorder.maintenance_task
+        with patch.object(
+            recorder, "_get_archive", side_effect=ArchiveUnavailable("unavailable")
+        ):
+            async with self.app_client.get(
+                "/v1/days", headers=self.authorized
+            ) as response:
+                self.assertEqual(response.status, 503)
+            today = datetime.now(self.zone).date().isoformat()
+            async with self.app_client.post(
+                "/v1/calendar-exports",
+                headers=self.authorized,
+                json={"start_date": today, "end_date": today},
+            ) as response:
+                self.assertEqual(response.status, 503)
 
     async def test_default_options_start_standby_with_private_routes_locked(self):
         options_file = self.work.parent / "options.json"

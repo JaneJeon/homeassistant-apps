@@ -236,6 +236,20 @@ class Archive:
         first, stop = sunrise.timestamp(), sunset.timestamp()
         return [path for slot, path in slots if first <= slot < stop]
 
+    def day_counts(self, today: date, endpoints: set[date] | None = None) -> dict[str, int]:
+        """Count exportable daylight photos, scanning only the endpoints on submission."""
+        if self.originals.is_symlink() or not self.originals.is_dir():
+            raise ArchiveError("The originals archive is unavailable.")
+        oldest = today - timedelta(days=ORIGINAL_RETENTION_DAYS)
+        days = endpoints if endpoints is not None else (
+            day for day, _ in self._dated_directories(self.originals)
+        )
+        return {
+            day.isoformat(): len(frames)
+            for day in days
+            if oldest <= day <= today and (frames := self.iter_day(day))
+        }
+
     def render_range(self, start: datetime, end: datetime, *, daily: bool = False) -> int:
         """Publish the selected daylight frames and return the number encoded."""
         self._check_encoding()
