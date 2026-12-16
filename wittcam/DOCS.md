@@ -13,7 +13,7 @@ Generate a random token, for example 32 random bytes encoded as hex. Set it in t
 1. Stop any direct backup camera clients. Disable the old WittCam config entry and confirm the old recorder has stopped. Leave its files in place. Wait for any video in progress to finish.
 2. Run [stage-archive.sh](stage-archive.sh) in Green’s Terminal & SSH app. It copies `/config/.storage/wittcam` into `/share/wittcam-import/archive` and checks the files against the original twice. Save the printed count and manifest digest.
 3. Enable `active` and start the app again. Before it contacts the camera, it copies the files into private storage, verifies every file and publishes the archive at `/data/wittcam`. Compare the count and SHA-256 digest in the app log with step 2. A failed import stops startup. Investigate a leftover staging directory before retrying.
-4. Load the matching integration, restart Core and enable the config entry. Check **Last capture**, view the camera and run **Create a WittCam time-lapse** for a day with photos. Open the result in **Media → My media → WittCam → Custom**.
+4. Load the matching integration, restart Core and enable the config entry. Check **Last capture**, view the camera and select a day with photos under **Cameras → Balcony**. Choose **Create time-lapse** and play the result.
 5. Keep the original backup. After verification, retire the temporary transfer copy. Later app starts use the private archive and do not reimport. Include the app in encrypted backups. Configuration backups alone no longer contain new originals.
 
 ## Recovery

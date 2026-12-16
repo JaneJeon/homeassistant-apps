@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from aiohttp import ClientSession, TCPConnector, web
 from astral import Observer
 
-from archive import ORIGINAL_RETENTION_DAYS
+from archive import ORIGINAL_RETENTION_DAYS, ArchiveError
 from client import CameraError, WittcamClient
 from import_archive import prepare
 from recorder import ExportBusy, Recorder, Status
@@ -222,6 +222,47 @@ async def _export(request: web.Request) -> web.Response:
     return web.json_response({"id": job_id}, status=202)
 
 
+async def _available_days(
+    recorder: Recorder, today: date, endpoints=None
+) -> dict[str, int]:
+    try:
+        archive = await recorder._get_archive()
+        return await asyncio.to_thread(archive.day_counts, today, endpoints)
+    except (ArchiveError, OSError) as err:
+        raise web.HTTPServiceUnavailable(
+            reason="The photo archive is unavailable."
+        ) from err
+
+
+async def _days(request: web.Request) -> web.Response:
+    recorder = _active(request)
+    days = await _available_days(recorder, datetime.now(recorder.zone).date())
+    return web.json_response(
+        {"timezone": recorder.zone.key, "days": days},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def _calendar_export(request: web.Request) -> web.Response:
+    recorder = _active(request)
+    data = await _body(request)
+    if not {"start_date", "end_date"} <= data.keys() or data.keys() - {
+        "start_date",
+        "end_date",
+        "daily",
+    }:
+        raise ValueError("Enter a start date, end date, and optional daily selection.")
+    today = datetime.now(recorder.zone).date()
+    start, end, daily = _export_range(data, recorder.zone, today)
+    days = await _available_days(recorder, today, {start.date(), end.date()})
+    if start.date().isoformat() not in days or end.date().isoformat() not in days:
+        raise ValueError("Both dates must have daylight photos available.")
+    if recorder.stopping:
+        raise web.HTTPServiceUnavailable(reason="The WittCam app is stopping.")
+    job_id = await recorder.queue_export(start, end, daily)
+    return web.json_response({"id": job_id}, status=202)
+
+
 def create_app(
     options: Options, *, work_dir: Path = _WORK_DIR, media_dir: Path = _MEDIA_DIR
 ) -> web.Application:
@@ -291,6 +332,8 @@ def create_app(
             web.put("/v1/settings", _settings),
             web.get("/v1/snapshot", _snapshot),
             web.post("/v1/exports", _export),
+            web.get("/v1/days", _days),
+            web.post("/v1/calendar-exports", _calendar_export),
         ]
     )
     return app
