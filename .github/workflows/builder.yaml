@@ -32,6 +32,9 @@ jobs:
       - name: Native backup lifecycle regressions
         run: python3 -m unittest discover -s native-backup-common/tests -v
 
+      - name: VictoriaMetrics Agent start script
+        run: python3 -m unittest discover -s vmagent/tests -v
+
       - name: Find app directories
         id: apps
         uses: home-assistant/actions/helpers/find-addons@master

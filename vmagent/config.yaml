@@ -1,0 +1,41 @@
+name: VictoriaMetrics Agent
+version: "0.1.0"
+slug: vmagent
+description: Scrapes metrics on the Green and forwards them to a VictoriaMetrics database elsewhere
+url: https://github.com/JaneJeon/homeassistant-apps/tree/master/vmagent
+arch:
+  - aarch64
+  - amd64
+init: false
+ports:
+  8429/tcp: null
+ports_description:
+  8429/tcp: Pushed metrics and the agent's own pages. Other apps reach it without this.
+map:
+  - addon_config
+backup_exclude:
+  - buffer/
+image: "ghcr.io/janejeon/vmagent"
+options:
+  remote_write_url: ""
+  buffer_megabytes: 512
+  homeassistant_url: ""
+  homeassistant_token: ""
+  homeassistant_https: false
+  homeassistant_scrape_interval: "60s"
+  homeassistant_scrape_timeout: "15s"
+  scrape_jobs: []
+schema:
+  remote_write_url: str
+  buffer_megabytes: int(512,8192)
+  homeassistant_url: "str?"
+  homeassistant_token: "password?"
+  homeassistant_https: bool
+  homeassistant_scrape_interval: "str?"
+  homeassistant_scrape_timeout: "str?"
+  scrape_jobs:
+    - job_name: str
+      target: str
+      scrape_interval: "str?"
+      scrape_timeout: "str?"
+      metrics_path: "str?"
