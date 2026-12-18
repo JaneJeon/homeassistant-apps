@@ -15,7 +15,7 @@ map:
   - addon_config
 backup_exclude:
   - buffer/
-image: "ghcr.io/janejeon/vmagent"
+image: "ghcr.io/janejeon/ha-vmagent"
 options:
   remote_write_url: ""
   buffer_megabytes: 512
