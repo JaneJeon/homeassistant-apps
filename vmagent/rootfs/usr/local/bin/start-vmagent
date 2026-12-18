@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Starts vmagent from the app's options."""
+
+import json
+import os
+from pathlib import Path
+
+OPTIONS = Path("/data/options.json")
+# Holds the Home Assistant token, so it stays out of /data and its backups.
+SCRAPE_CONFIG = Path("/tmp/promscrape.json")
+BUFFER = "/data/buffer"
+BINARY = "/vmagent-prod"
+
+
+def scrape_config(options):
+    """The scrape configuration, as a dict. JSON is valid YAML, so it is
+    written as JSON and every string is quoted safely."""
+    jobs = []
+    url = options.get("homeassistant_url")
+    if url:
+        token = options.get("homeassistant_token")
+        if not token:
+            raise ValueError("homeassistant_url needs homeassistant_token")
+        jobs.append(
+            {
+                "job_name": "home-assistant",
+                "scrape_interval": options.get("homeassistant_scrape_interval") or "60s",
+                "scrape_timeout": options.get("homeassistant_scrape_timeout") or "15s",
+                "metrics_path": "/api/prometheus",
+                "scheme": "https" if options.get("homeassistant_https") else "http",
+                "authorization": {"credentials": token},
+                "static_configs": [{"targets": [url]}],
+            }
+        )
+    names = {job["job_name"] for job in jobs}
+    for job in options.get("scrape_jobs") or []:
+        name = job["job_name"]
+        if name in names:
+            raise ValueError(f"two scrape jobs are named {name}")
+        names.add(name)
+        entry = {"job_name": name, "static_configs": [{"targets": [job["target"]]}]}
+        for key in ("scrape_interval", "scrape_timeout", "metrics_path"):
+            if job.get(key):
+                entry[key] = job[key]
+        jobs.append(entry)
+    return {
+        "global": {"scrape_interval": "1m", "scrape_timeout": "15s"},
+        "scrape_config_files": ["/config/*.yaml", "/config/*.yml"],
+        "scrape_configs": jobs,
+    }
+
+
+def arguments(options):
+    """vmagent's command line."""
+    url = options.get("remote_write_url") or ""
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("remote_write_url must start with http:// or https://")
+    megabytes = int(options.get("buffer_megabytes") or 512)
+    return [
+        BINARY,
+        f"-promscrape.config={SCRAPE_CONFIG}",
+        f"-remoteWrite.url={url}",
+        f"-remoteWrite.tmpDataPath={BUFFER}",
+        f"-remoteWrite.maxDiskUsagePerURL={megabytes}MB",
+        "-httpListenAddr=:8429",
+    ]
+
+
+def main():
+    options = json.loads(OPTIONS.read_text())
+    args = arguments(options)
+    SCRAPE_CONFIG.touch(mode=0o600)
+    SCRAPE_CONFIG.write_text(json.dumps(scrape_config(options)))
+    os.execv(args[0], args)
+
+
+if __name__ == "__main__":
+    main()
