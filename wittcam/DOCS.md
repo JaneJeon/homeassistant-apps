@@ -23,3 +23,5 @@ If activation fails, stop the app before bringing the previous recorder back. Pr
 ## Operation
 
 The app serializes camera requests and shares snapshots for up to ten seconds. Preview works after sunset. Capture runs independently of daily, growth and custom video jobs. A failed custom export retains the last verified video. New captures pause when a write would leave less than 5 GiB free.
+
+When a verified legacy daily video and retained near-noon JPEG are still available, maintenance recovers that date if it has no daylight originals. It trims the leading and trailing dark frames using brightness and stores recovered frames in their original video order under `/data/wittcam/recovered`. A manifest records the source hash and frame indices. Exact capture timestamps are unavailable. The calendar marks these dates and one-photo-per-day exports use the retained near-noon JPEG. Recovered dates follow the same 365-day retention as originals. Failed recovery leaves its source video in place for retry.
