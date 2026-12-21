@@ -5,9 +5,6 @@ Home Assistant app repository for services running on HA Green. Add `https://git
 | App                       | Purpose                                        | Endpoint                         |
 | ------------------------- | ---------------------------------------------- | -------------------------------- |
 | Grafana (Fixed)           | Grafana service                                | —                                |
-| Grafana Image Renderer    | Rendering service for Grafana                  | —                                |
-| VictoriaMetrics           | Metrics with native snapshot backups           | `http://homeassistant:8428`      |
-| VictoriaLogs              | Logs with native snapshot backups              | `http://homeassistant:9428`      |
 | WittCam                   | Daylight camera archive and time-lapse exports | Internal only                    |
 | VictoriaMetrics Agent     | Scrapes and forwards metrics to another server | Internal only, on app port 8429  |
 | App Disk I/O              | Per-container storage I/O history              | Sends to VictoriaMetrics         |
