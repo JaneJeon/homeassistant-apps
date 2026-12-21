@@ -245,6 +245,34 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
         ) as response:
             self.assertEqual(response.status, 400)
 
+    async def test_calendar_lists_recovered_dates_and_accepts_them_as_endpoints(self):
+        app = await self.start_app(self.options)
+        recorder = app[_RECORDER]
+        await recorder.maintenance_task
+        archive = await recorder._get_archive()
+        day = (datetime.now(self.zone).date() - timedelta(days=2)).isoformat()
+        folder = archive.recovered / day
+        folder.mkdir()
+        (folder / "manifest.json").write_text('{"first_index":1,"last_index":2}')
+        for name in ("frame-001.jpg", "frame-002.jpg", "near-noon.jpg"):
+            (folder / name).write_bytes(self.camera.jpeg)
+        async with self.app_client.get("/v1/days", headers=self.authorized) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(
+                await response.json(),
+                {"timezone": self.zone.key, "days": {day: 2}, "recovered_days": [day]},
+            )
+        with patch.object(archive, "_encode") as encode:
+            async with self.app_client.post(
+                "/v1/calendar-exports",
+                headers=self.authorized,
+                json={"start_date": day, "end_date": day, "daily": True},
+            ) as response:
+                self.assertEqual(response.status, 202)
+            await recorder.export_task
+            self.assertEqual(encode.call_args.args[0], [folder / "near-noon.jpg"])
+        self.assertEqual((await self.status())["export"]["state"], "complete")
+
     async def test_calendar_unavailable_archive(self):
         app = await self.start_app(self.options)
         recorder = app[_RECORDER]

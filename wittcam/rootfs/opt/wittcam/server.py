@@ -224,10 +224,10 @@ async def _export(request: web.Request) -> web.Response:
 
 async def _available_days(
     recorder: Recorder, today: date, endpoints=None
-) -> dict[str, int]:
+) -> tuple[dict[str, int], list[str]]:
     try:
         archive = await recorder._get_archive()
-        return await asyncio.to_thread(archive.day_counts, today, endpoints)
+        return await asyncio.to_thread(archive.day_inventory, today, endpoints)
     except (ArchiveError, OSError) as err:
         raise web.HTTPServiceUnavailable(
             reason="The photo archive is unavailable."
@@ -236,9 +236,14 @@ async def _available_days(
 
 async def _days(request: web.Request) -> web.Response:
     recorder = _active(request)
-    days = await _available_days(recorder, datetime.now(recorder.zone).date())
+    days, recovered = await _available_days(
+        recorder, datetime.now(recorder.zone).date()
+    )
+    payload = {"timezone": recorder.zone.key, "days": days}
+    if recovered:
+        payload["recovered_days"] = recovered
     return web.json_response(
-        {"timezone": recorder.zone.key, "days": days},
+        payload,
         headers={"Cache-Control": "no-store"},
     )
 
@@ -254,7 +259,7 @@ async def _calendar_export(request: web.Request) -> web.Response:
         raise ValueError("Enter a start date, end date, and optional daily selection.")
     today = datetime.now(recorder.zone).date()
     start, end, daily = _export_range(data, recorder.zone, today)
-    days = await _available_days(recorder, today, {start.date(), end.date()})
+    days, _ = await _available_days(recorder, today, {start.date(), end.date()})
     if start.date().isoformat() not in days or end.date().isoformat() not in days:
         raise ValueError("Both dates must have daylight photos available.")
     if recorder.stopping:

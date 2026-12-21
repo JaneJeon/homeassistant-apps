@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import errno
 import hashlib
+import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -15,6 +17,10 @@ import tempfile
 from threading import Event
 from time import monotonic
 
+from PIL import Image
+
+
+_LOGGER = logging.getLogger(__name__)
 
 MIN_FREE_BYTES = 5 * 1024**3
 FFMPEG_TIMEOUT_SECONDS = 15 * 60
@@ -23,6 +29,9 @@ ENCODE_OVERHEAD_BYTES = 16 * 1024**2
 DAILY_RETENTION_DAYS = 30
 ORIGINAL_RETENTION_DAYS = 365
 FRAME_INTERVAL_SECONDS = 5 * 60
+RECOVERY_BRIGHTNESS = 70
+MAX_LEGACY_FRAMES = 300  # Five-minute slots on a 25-hour day.
+RECOVERY_FRAME_BUDGET = 8 * 1024**2
 FRAME_NAME = re.compile(
     r"(-[0-9]{19}|[0-9]{20})_(?:[01][0-9]|2[0-3])[0-5][0-9][0-5][0-9][0-9]{6}\.jpg"
 )
@@ -63,6 +72,7 @@ class Archive:
         self.daylight = daylight
         self.frames = self.work_dir / "frames"
         self.originals = self.work_dir / "originals"
+        self.recovered = self.work_dir / "recovered"
         self.noon = self.work_dir / "noon"
         self.verified = self.work_dir / "verified"
         self.daily = self.media_dir / "Daily"
@@ -71,10 +81,15 @@ class Archive:
         self._encoding_stopped = Event()
         self._verified_stats: dict[date, tuple[tuple[int, ...], tuple[int, ...]]] = {}
         self._last_original_prune: date | None = None
-        for directory in (self.frames, self.originals, self.noon, self.verified, self.daily, self.growth, self.custom):
+        for directory in (self.frames, self.originals, self.recovered, self.noon, self.verified, self.daily, self.growth, self.custom):
             if directory.is_symlink():
                 raise ArchiveError(f"archive directory is a symlink: {directory}")
             directory.mkdir(parents=True, exist_ok=True)
+        # A stopped process can leave an unfinished recovery. Dated directories
+        # are published only after all frames and the manifest have been verified.
+        for directory in self.recovered.glob(".recover-*"):
+            if not directory.is_symlink() and directory.is_dir():
+                shutil.rmtree(directory)
         # A stopped process can leave private scratch files, never public videos.
         for directory in self.work_dir.glob("encode-*"):
             if not directory.is_symlink() and directory.is_dir():
@@ -236,19 +251,50 @@ class Archive:
         first, stop = sunrise.timestamp(), sunset.timestamp()
         return [path for slot, path in slots if first <= slot < stop]
 
-    def day_counts(self, today: date, endpoints: set[date] | None = None) -> dict[str, int]:
-        """Count exportable daylight photos, scanning only the endpoints on submission."""
-        if self.originals.is_symlink() or not self.originals.is_dir():
-            raise ArchiveError("The originals archive is unavailable.")
+    def recovered_frames(self, day: date) -> list[Path]:
+        """Read an ordered, published day without assigning capture timestamps."""
+        folder = self.recovered / day.isoformat()
+        if folder.is_symlink():
+            raise ArchiveError(f"recovery directory is a symlink: {folder}")
+        if not folder.exists():
+            return []
+        try:
+            manifest = folder / "manifest.json"
+            if manifest.is_symlink():
+                raise ValueError("manifest is a symlink")
+            data = json.loads(manifest.read_text())
+            first, last = data["first_index"], data["last_index"]
+            if not (type(first) is int and type(last) is int and 0 <= first <= last < MAX_LEGACY_FRAMES):
+                raise ValueError("invalid frame indices")
+            frames = [folder / f"frame-{index:03d}.jpg" for index in range(first, last + 1)]
+            if any(path.is_symlink() or not path.is_file() for path in [*frames, folder / "near-noon.jpg"]):
+                raise ValueError("recovered frames are missing or invalid")
+            return frames
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            raise ArchiveError(f"Invalid recovered day {day}: {err}") from err
+
+    def day_inventory(self, today: date, endpoints: set[date] | None = None) -> tuple[dict[str, int], list[str]]:
+        """List available dates with provenance, preferring daylight originals."""
+        if any(root.is_symlink() or not root.is_dir() for root in (self.originals, self.recovered)):
+            raise ArchiveError("The photo archive is unavailable.")
         oldest = today - timedelta(days=ORIGINAL_RETENTION_DAYS)
-        days = endpoints if endpoints is not None else (
-            day for day, _ in self._dated_directories(self.originals)
-        )
-        return {
-            day.isoformat(): len(frames)
-            for day in days
-            if oldest <= day <= today and (frames := self.iter_day(day))
+        days = endpoints if endpoints is not None else {
+            day for root in (self.originals, self.recovered)
+            for day, _ in self._dated_directories(root)
         }
+        counts = {}
+        recovered_days = []
+        for day in sorted(days):
+            if not oldest <= day <= today:
+                continue
+            frames = self.iter_day(day)
+            if not frames:
+                frames = self.recovered_frames(day)
+                if frames:
+                    recovered_days.append(day.isoformat())
+            if frames:
+                counts[day.isoformat()] = len(frames)
+        return counts, recovered_days
 
     def render_range(self, start: datetime, end: datetime, *, daily: bool = False) -> int:
         """Publish the selected daylight frames and return the number encoded."""
@@ -266,7 +312,7 @@ class Archive:
             raise ArchiveError(f"the start and end dates must be within {ORIGINAL_RETENTION_DAYS} days")
 
         destination = self.custom / "Latest.mp4"
-        for path in (self.originals, self.custom, destination):
+        for path in (self.originals, self.recovered, self.custom, destination):
             if path.is_symlink():
                 raise ArchiveError(f"archive path is a symlink: {path}")
         frames = []
@@ -274,12 +320,23 @@ class Archive:
             for offset in range(date_difference + 1):
                 self._check_encoding()
                 day = start.date() + timedelta(days=offset)
-                selected = [path for path in self.iter_day(day)
+                originals = self.iter_day(day)
+                selected = [path for path in originals
                             if first <= int(path.name.split("_", 1)[0]) <= last]
-                if daily and selected:
-                    frames.append(min(selected, key=self._distance_from_noon))
-                else:
-                    frames.extend(selected)
+                if originals:
+                    if daily and selected:
+                        frames.append(min(selected, key=self._distance_from_noon))
+                    else:
+                        frames.extend(selected)
+                    continue
+                # Legacy callers may supply times. Recovered videos carry no
+                # timestamps, so include them only for whole calendar days.
+                if ((day == start.date() and start.time() != time.min)
+                        or (day == end.date() and end.time() < time(23, 59, 59))):
+                    continue
+                recovered = self.recovered_frames(day)
+                if recovered:
+                    frames.extend([self.recovered / day.isoformat() / "near-noon.jpg"] if daily else recovered)
             if not frames:
                 raise ArchiveError("there are no daylight originals in the selected range")
 
@@ -435,6 +492,74 @@ class Archive:
         if self._distance_from_noon(nearest) <= 2 * 3600 * 1_000_000:
             self._atomic_bytes(noon, nearest.read_bytes())
 
+    def _recover_day(self, day: date) -> None:
+        """Recover the bright portion of a verified legacy video, in frame order."""
+        destination = self.recovered / day.isoformat()
+        if self.recovered_frames(day):
+            return
+        video = self.daily / f"{day}.mp4"
+        marker = self.verified / f"{day}.sha256"
+        noon = self.noon / f"{day}.jpg"
+        if noon.is_symlink() or not noon.is_file():
+            raise ArchiveError(f"missing retained near-noon photo for {day}")
+        self._check_verified(day, video, marker)
+        source_hash = marker.read_text()
+        command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror",
+                   "-threads", "1", "-i", str(video), "-map", "0:v:0",
+                   "-vf", "scale=1:1,format=gray", "-frames:v", str(MAX_LEGACY_FRAMES + 1),
+                   "-f", "rawvideo", "-"]
+        brightness = self._run(command, "measure legacy footage").stdout
+        if not 0 < len(brightness) <= MAX_LEGACY_FRAMES:
+            raise ArchiveError(f"unexpected legacy frame count for {day}")
+        bright = [index for index, value in enumerate(brightness) if value >= RECOVERY_BRIGHTNESS]
+        if not bright:
+            raise ArchiveError(f"no bright frames in the verified video for {day}")
+        first, last = bright[0], bright[-1]
+        count = last - first + 1
+        if shutil.disk_usage(self.recovered).free < MIN_FREE_BYTES + count * RECOVERY_FRAME_BUDGET:
+            raise DiskSpaceLow("not enough free space to recover legacy footage")
+        with tempfile.TemporaryDirectory(prefix=".recover-", dir=self.recovered) as scratch:
+            stage = Path(scratch) / "day"
+            stage.mkdir()
+            self._run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror",
+                       "-threads", "1", "-filter_threads", "1", "-i", str(video),
+                       "-map", "0:v:0", "-vf", f"trim=start_frame={first}:end_frame={last + 1}",
+                       "-fps_mode", "passthrough", "-q:v", "2", "-start_number", str(first),
+                       str(stage / "frame-%03d.jpg")], "extract recovered frames")
+            if len(list(stage.iterdir())) != count:
+                raise ArchiveError(f"recovery decoded an unexpected number of frames for {day}")
+            for index in range(first, last + 1):
+                self._check_encoding()
+                path = stage / f"frame-{index:03d}.jpg"
+                with Image.open(path) as image:
+                    if image.format != "JPEG":
+                        raise ArchiveError(f"invalid recovered JPEG for {day}")
+                    image.load()
+                with path.open("rb") as handle:
+                    os.fsync(handle.fileno())
+            with Image.open(noon) as image:
+                if image.format != "JPEG":
+                    raise ArchiveError(f"invalid retained near-noon photo for {day}")
+                image.load()
+            self._atomic_bytes(stage / "near-noon.jpg", noon.read_bytes())
+            self._check_verified(day, video, marker)
+            if source_hash != marker.read_text():
+                raise ArchiveError(f"legacy source changed during recovery for {day}")
+            if shutil.disk_usage(self.recovered).free < MIN_FREE_BYTES:
+                raise DiskSpaceLow("legacy recovery would use the free space reserve")
+            self._atomic_bytes(stage / "manifest.json", json.dumps({
+                "source": video.name, "source_sha256": source_hash,
+                "near_noon_sha256": self._file_hash(stage / "near-noon.jpg"),
+                "first_index": first, "last_index": last,
+                "brightness_threshold": RECOVERY_BRIGHTNESS,
+                "capture_times": None,
+            }, indent=2).encode())
+            self._check_encoding()
+            self._sync_directory(stage)
+            os.rename(stage, destination)
+            self._sync_directory(self.recovered)
+        _LOGGER.info("Recovered %s: %d frames from verified video SHA-256 %s", day, count, source_hash)
+
     def _expire_originals(self, today: date) -> None:
         if today == self._last_original_prune:
             return
@@ -447,6 +572,10 @@ class Archive:
                 if not legacy.exists() and not legacy.is_symlink():
                     frame.unlink()
             self._remove_empty(folder)
+        for day, folder in self._dated_directories(self.recovered):
+            if day >= cutoff:
+                break
+            shutil.rmtree(folder)
         self._last_original_prune = today
 
     def maintain(self, now: datetime) -> None:
@@ -454,17 +583,21 @@ class Archive:
         self._check_encoding()
         today = now.date()
         failures = []
+        incomplete_days = set()
+        migration_unavailable = False
         days_to_encode = [today - timedelta(days=offset) for offset in range(DAILY_RETENTION_DAYS, 0, -1)]
         try:
             self._migrate_legacy_through(today - timedelta(days=1))
         except _LegacyMigrationError as exc:
             failures.append(str(exc))
-            days_to_encode = [day for day in days_to_encode if day not in exc.incomplete_days]
+            incomplete_days = exc.incomplete_days
+            days_to_encode = [day for day in days_to_encode if day not in incomplete_days]
         except LegacyFrameConflict as exc:
             failures.append(str(exc))
         except OSError as exc:
             failures.append(str(exc))
             days_to_encode = []
+            migration_unavailable = True
         cutoff = today - timedelta(days=DAILY_RETENTION_DAYS)
         for day in days_to_encode:
             self._check_encoding()
@@ -473,12 +606,34 @@ class Archive:
             except (ArchiveError, OSError) as exc:
                 failures.append(f"{day}: {exc}")
         self._check_encoding()
+        # A legacy recording with a retained noon JPEG may have been created
+        # before originals were kept. Recover it before its daily video expires.
+        failed_recovery = set()
+        for marker in sorted(self.verified.glob("*.sha256")):
+            try:
+                day = date.fromisoformat(marker.stem)
+            except ValueError:
+                continue
+            if (day.isoformat() != marker.stem
+                    or not today - timedelta(days=ORIGINAL_RETENTION_DAYS) <= day < today
+                    or self.iter_day(day)
+                    or not (self.noon / f"{day}.jpg").exists()):
+                continue
+            if migration_unavailable or day in incomplete_days:
+                failed_recovery.add(day)
+                continue
+            try:
+                self._recover_day(day)
+            except (ArchiveError, OSError, ValueError) as exc:
+                failed_recovery.add(day)
+                failures.append(f"recovery {day}: {exc}")
+        self._check_encoding()
         for video in self.daily.glob("*.mp4"):
             try:
                 day = date.fromisoformat(video.stem)
             except ValueError:
                 continue
-            if day < cutoff:
+            if day < cutoff and day not in failed_recovery:
                 video.unlink()
                 (self.verified / f"{day.isoformat()}.sha256").unlink(missing_ok=True)
                 self._verified_stats.pop(day, None)
