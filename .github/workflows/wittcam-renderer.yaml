@@ -1,0 +1,82 @@
+name: WittCam renderer
+
+# The renderer is not a Home Assistant app, so the app builder leaves it out. It runs on the
+# Kubernetes cluster and renders the videos that the WittCam app queues.
+on:
+  pull_request:
+    branches:
+      - master
+    paths:
+      - "wittcam-renderer/**"
+      - "wittcam/rootfs/**"
+      - ".github/workflows/wittcam-renderer.yaml"
+  push:
+    branches:
+      - master
+    paths:
+      - "wittcam-renderer/**"
+      - "wittcam/rootfs/**"
+      - ".github/workflows/wittcam-renderer.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  with-app:
+    name: Render with the WittCam app
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6.1.0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install FFmpeg and the pinned dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install --only-binary=:all: -r wittcam/rootfs/requirements.txt
+
+      - name: Queue, render and publish every kind of video
+        working-directory: wittcam-renderer
+        run: python -m unittest -v tests.test_with_app
+
+  image:
+    name: Build the image
+    needs: with-app
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/janejeon/wittcam-renderer
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      # The build runs the renderer's own tests with the FFmpeg that ships in the image.
+      - name: Build and test
+        run: |
+          version=$(cat wittcam-renderer/VERSION)
+          docker build --tag "$IMAGE:$version" wittcam-renderer
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # A published version never changes. Raise VERSION to publish a new one.
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
+            echo "$IMAGE:$VERSION is already published."
+          else
+            docker push "$IMAGE:$VERSION"
+          fi

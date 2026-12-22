@@ -12,6 +12,7 @@ import logging
 from math import isfinite
 from pathlib import Path
 import re
+import subprocess
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiohttp import ClientSession, TCPConnector, web
@@ -20,7 +21,13 @@ from astral import Observer
 from archive import ORIGINAL_RETENTION_DAYS, ArchiveError
 from client import CameraError, WittcamClient
 from import_archive import prepare
-from recorder import ExportBusy, Recorder, Status
+from recorder import ExportBusy, ExportNotCancelled, Recorder, Status
+from render_client import (
+    RenderClient,
+    client_certificate,
+    public_certificate,
+    tls_context,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _OPTIONS = Path("/data/options.json")
@@ -36,6 +43,8 @@ class Options:
     host: str | None = None
     observer: Observer | None = None
     zone: ZoneInfo | None = None
+    renderer_url: str = ""
+    renderer_certificate: str = ""
 
     @classmethod
     def read(cls, path: Path) -> Options:
@@ -85,8 +94,35 @@ class Options:
 
         origin_host = f"[{address}]" if address.version == 6 else str(address)
         return cls(
-            token, True, origin_host, Observer(latitude, longitude, elevation), zone
+            token,
+            True,
+            origin_host,
+            Observer(latitude, longitude, elevation),
+            zone,
+            str(config.get("renderer_url") or ""),
+            str(config.get("renderer_certificate") or ""),
         )
+
+
+def _render_client(options: Options, work_dir: Path) -> RenderClient | None:
+    """Set up the renderer connection. A mistake here must not stop the photos."""
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        certificate = client_certificate(work_dir)
+        _LOGGER.info(
+            "This app's certificate, for the renderer to trust:\n%s",
+            public_certificate(certificate),
+        )
+        if not options.renderer_url and not options.renderer_certificate:
+            _LOGGER.warning("No renderer is configured. New videos wait in the queue.")
+            return None
+        if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?/?", options.renderer_url):
+            raise ValueError("renderer_url must look like https://host:port")
+        context = tls_context(certificate, options.renderer_certificate)
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        _LOGGER.error("Could not set up the renderer. New videos wait: %s", err)
+        return None
+    return RenderClient(options.renderer_url, context)
 
 
 def _date_field(value: object) -> date:
@@ -222,6 +258,11 @@ async def _export(request: web.Request) -> web.Response:
     return web.json_response({"id": job_id}, status=202)
 
 
+async def _cancel_export(request: web.Request) -> web.Response:
+    await _active(request).cancel_export(request.match_info["id"])
+    return web.Response(status=204)
+
+
 async def _available_days(
     recorder: Recorder, today: date, endpoints=None
 ) -> tuple[dict[str, int], list[str]]:
@@ -290,6 +331,8 @@ def create_app(
             return _error(str(err), 400)
         except ExportBusy:
             return _error("A WittCam export is already queued or running.", 409)
+        except ExportNotCancelled:
+            return _error("Only an export that waits its turn can be cancelled.", 409)
         except web.HTTPException as err:
             return _error(err.reason, err.status)
         except Exception:
@@ -307,10 +350,17 @@ def create_app(
             yield
             return
 
+        render_client = await asyncio.to_thread(_render_client, options, work_dir)
         async with ClientSession(connector=TCPConnector(force_close=True)) as session:
             client = WittcamClient(session, options.host)
             recorder = app[_RECORDER] = Recorder(
-                client, status, work_dir, media_dir, options.observer, options.zone
+                client,
+                status,
+                work_dir,
+                media_dir,
+                options.observer,
+                options.zone,
+                render_client,
             )
             recorder.start()
             _LOGGER.info("WittCam app started with camera access enabled")
@@ -337,6 +387,7 @@ def create_app(
             web.put("/v1/settings", _settings),
             web.get("/v1/snapshot", _snapshot),
             web.post("/v1/exports", _export),
+            web.delete("/v1/exports/{id}", _cancel_export),
             web.get("/v1/days", _days),
             web.post("/v1/calendar-exports", _calendar_export),
         ]
