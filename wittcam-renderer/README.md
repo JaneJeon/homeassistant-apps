@@ -19,7 +19,7 @@ It never contacts anything. It logs job numbers, counts, sizes and times, not ph
 | Setting                             | Meaning                                                         |
 | ----------------------------------- | --------------------------------------------------------------- |
 | `/tls/tls.crt`, `/tls/tls.key`      | The renderer's own certificate and key                          |
-| `/tls/client.crt`                   | The certificates of the apps that may use it                    |
+| `/tls/client.crt`                   | The certificates of the apps that may use it. Empty: nobody     |
 | `/scratch`                          | Writable space for one job, emptied at every start              |
 | `THREADS`                           | FFmpeg threads, 4 by default                                    |
 | `MAX_JOB_BYTES`, `MAX_OUTPUT_BYTES` | Limits, 12 GiB and 3 GiB by default. `/scratch` must hold both. |

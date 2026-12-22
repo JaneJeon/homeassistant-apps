@@ -350,12 +350,18 @@ def create_health_app() -> web.Application:
 
 
 def tls_context(certificate: Path, key: Path, clients: Path) -> ssl.SSLContext:
-    """Accept only the certificates listed in clients. There is no certificate authority."""
+    """Accept only the certificates listed in clients. There is no certificate authority.
+
+    An empty list accepts nobody, so the renderer can be deployed before its first client.
+    """
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.verify_mode = ssl.CERT_REQUIRED
     context.load_cert_chain(certificate, key)
-    context.load_verify_locations(clients)
+    if clients.read_text().strip():
+        context.load_verify_locations(clients)
+    else:
+        _LOGGER.warning("%s is empty, so nobody can use this renderer yet", clients)
     return context
 
 

@@ -285,7 +285,8 @@ class TlsTest(unittest.IsolatedAsyncioTestCase):
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
              "-noenc", "-days", "30", "-subj", f"/CN={name}", "-addext", f"extendedKeyUsage={usage}",
-             "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", certificate],
+             "-addext", "subjectAltName=DNS:localhost",
+             "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", key, "-out", certificate],
             check=True, capture_output=True)
         return certificate, key
 
@@ -301,15 +302,18 @@ class TlsTest(unittest.IsolatedAsyncioTestCase):
         (self.root / "stranger").mkdir()
         stranger_cert, stranger_key = self.certificate("client", "clientAuth", "stranger")
 
+        nobody = self.root / "nobody.crt"
+        nobody.write_text("\n")
+
         runner = web.AppRunner(renderer.create_app(renderer.Settings(self.root / "scratch")))
         self.addAsyncCleanup(runner.cleanup)
         await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=renderer.tls_context(
-            server_cert, server_key, client_cert))
-        await site.start()
-        port = runner.addresses[0][1]
+        for clients in (client_cert, nobody):
+            await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=renderer.tls_context(
+                server_cert, server_key, clients)).start()
+        port, closed_port = (address[1] for address in runner.addresses)
 
-        async def status(pair, trusted) -> int:
+        async def status(pair, trusted, port=port) -> int:
             context = ssl.create_default_context(cafile=trusted)
             if pair is not None:
                 context.load_cert_chain(*pair)
@@ -326,6 +330,9 @@ class TlsTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(name), self.assertRaises(ClientError):
                 await status(pair, trusted)
+        for pair in (None, (client_cert, client_key)):
+            with self.subTest("nobody is trusted yet"), self.assertRaises(ClientError):
+                await status(pair, server_cert, closed_port)
 
     async def test_the_health_port_serves_nothing_else(self):
         async with TestClient(TestServer(renderer.create_health_app())) as client:
