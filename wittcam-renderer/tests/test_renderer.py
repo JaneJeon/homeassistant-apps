@@ -230,7 +230,11 @@ class RendererTest(unittest.IsolatedAsyncioTestCase):
             output = BytesIO()
             image.save(output, "JPEG")
             large.append(output.getvalue())
-        self.assertIn("instead of 6", await failure(body(large, max_output_bytes=100_000), 3))
+        self.assertRegex(await failure(body(large, max_output_bytes=100_000), 3),
+                         "larger than 100000 bytes|instead of 6")
+        with self.fake_ffmpeg('for output; do :; done; head -c 100001 /dev/zero > "$output"\n'):
+            self.assertIn("larger than 100000 bytes",
+                          await failure(body(self.photos, max_output_bytes=100_000), 5))
         with patch.object(video, "decoded_frames", return_value=2):
             self.assertIn("2 frames instead of 3", await failure(body(self.photos), 4))
 

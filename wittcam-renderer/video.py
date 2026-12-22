@@ -50,6 +50,9 @@ async def encode(
          "-fs", str(max_output_bytes), "-f", "mp4", str(output)],
         "encode",
     )
+    # -fs saves disk space on a long video, but some FFmpeg versions write the last frames anyway.
+    if output.stat().st_size > max_output_bytes:
+        raise RenderError(f"the video is larger than {max_output_bytes} bytes")
 
 
 async def decoded_frames(video: Path, threads: int) -> int:
