@@ -1,3 +1,11 @@
+# 1.3.0
+
+- Render all videos on the Kubernetes cluster instead of Green: custom exports, daily videos and plant growth. Set `renderer_url` and `renderer_certificate` first. Until then, new videos wait in the queue.
+- Keep unfinished videos in a queue on disk. They survive restarts and outages, and start by themselves when the renderer is back.
+- Render a custom export before waiting daily and plant growth videos.
+- Cancel an export that has not started to render.
+- Keep reporting the last finished export while the next one waits or renders.
+
 # 1.2.0
 
 - Recover older verified daylight footage from daily videos when individual photos were deleted.

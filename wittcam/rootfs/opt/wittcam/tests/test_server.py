@@ -3,9 +3,9 @@
 import asyncio
 from datetime import date, datetime, timedelta
 from io import BytesIO
+import json
 from pathlib import Path
 import tempfile
-from threading import Event
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -15,8 +15,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from astral import Observer
 from PIL import Image
 
-from archive import ArchiveError
+from fake_renderer import FakeRenderer, until
 from recorder import ArchiveUnavailable
+from render_client import RenderClient
 from server import Options, _RECORDER, _export_range, create_app
 
 
@@ -84,6 +85,21 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
             patch("recorder.daylight", side_effect=self.no_daylight)
         )
         self.enterContext(patch("archive.MIN_FREE_BYTES", 0))
+        for name in ("POLL_SECONDS", "FIRST_RETRY_SECONDS", "LONGEST_RETRY_SECONDS"):
+            self.enterContext(patch(f"dispatcher.{name}", 0.01))
+        self.renderer = FakeRenderer()
+        renderer_server = TestServer(self.renderer.app)
+        await renderer_server.start_server()
+        self.addAsyncCleanup(renderer_server.close)
+        # Certificates have their own tests. Here the renderer speaks plain HTTP.
+        self.enterContext(
+            patch(
+                "server._render_client",
+                side_effect=lambda options, work_dir: RenderClient(
+                    str(renderer_server.make_url("")), None
+                ),
+            )
+        )
 
     @staticmethod
     def no_daylight(observer, day, zone):
@@ -105,6 +121,43 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
         ) as response:
             self.assertEqual(response.status, 200)
             return await response.json()
+
+    async def export(self, data, expected=202, path="/v1/exports"):
+        async with self.app_client.post(
+            path, headers=self.authorized, json=data
+        ) as response:
+            self.assertEqual(response.status, expected, await response.text())
+            return (await response.json()).get("id")
+
+    async def cancel(self, job_id):
+        async with self.app_client.delete(
+            f"/v1/exports/{job_id}", headers=self.authorized
+        ) as response:
+            return response.status
+
+    async def phase(self, expected):
+        async with asyncio.timeout(5):
+            while (status := await self.status())["export_phase"] != expected:
+                await asyncio.sleep(0.01)
+        return status
+
+    async def app_with_photos(self):
+        """Start the app with two photos taken today and return their archive."""
+        app = await self.start_app(self.options)
+        recorder = app[_RECORDER]
+        await recorder.maintenance_task
+        archive = await recorder._get_archive()
+        self.daylight.side_effect = lambda observer, day, zone: (
+            datetime.combine(day, datetime.min.time(), zone),
+            datetime.combine(day, datetime.min.time(), zone) + timedelta(days=1),
+        )
+        noon = datetime.now(self.zone).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        for minutes in (0, 5):
+            archive.store_frame(noon + timedelta(minutes=minutes), b"photo")
+        self.today = {"start_date": noon.date().isoformat()}
+        return recorder
 
     async def test_standby_only_exposes_authenticated_status_and_health(self):
         await self.start_app(Options(self.options.api_token))
@@ -128,6 +181,7 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
             ("PUT", "/v1/settings"),
             ("GET", "/v1/snapshot"),
             ("POST", "/v1/exports"),
+            ("DELETE", "/v1/exports/1"),
             ("GET", "/v1/days"),
             ("POST", "/v1/calendar-exports"),
         ):
@@ -204,40 +258,27 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
                 "/v1/calendar-exports", headers=self.authorized, json=data
             ) as response:
                 self.assertEqual(response.status, 400, data)
-        self.assertIsNone(recorder.export_task)
+        self.assertEqual((await self.status())["export_phase"], "idle")
         data = {
             "start_date": first.isoformat(),
             "end_date": last.isoformat(),
             "daily": True,
         }
-        started, release = asyncio.Event(), Event()
-        loop = asyncio.get_running_loop()
-
-        def render(start, end, *, daily):
-            loop.call_soon_threadsafe(started.set)
-            release.wait(5)
-            return 2
-
-        with patch.object(archive, "render_range", side_effect=render):
-            try:
-                async with self.app_client.post(
-                    "/v1/calendar-exports", headers=self.authorized, json=data
-                ) as response:
-                    self.assertEqual(response.status, 202)
-                await asyncio.wait_for(started.wait(), 2)
-                async with self.app_client.post(
-                    "/v1/calendar-exports", headers=self.authorized, json=data
-                ) as response:
-                    self.assertEqual(response.status, 409)
-            finally:
-                release.set()
-            await recorder.export_task
-            data["end_date"] = data["start_date"]
-            async with self.app_client.post(
-                "/v1/calendar-exports", headers=self.authorized, json=data
-            ) as response:
-                self.assertEqual(response.status, 202)
-            await recorder.export_task
+        calendar = "/v1/calendar-exports"
+        self.renderer.hold = True
+        await self.export(data, path=calendar)
+        await until(lambda: self.renderer.job)
+        await self.export(data, 409, calendar)
+        self.renderer.hold = False
+        self.renderer.finish()
+        export = (await self.phase("complete"))["export"]
+        self.assertEqual((export["state"], export["count"]), ("complete", 2))
+        self.assertIn("Exported 2 photos to Custom", export["message"])
+        self.assertIn("Skipped 1 date with no", export["message"])
+        data["end_date"] = data["start_date"]
+        await self.export(data, path=calendar)
+        await until(lambda: len(self.renderer.received) == 2)
+        self.assertEqual((await self.phase("complete"))["export"]["count"], 1)
         for path in (archive.originals / first.isoformat()).iterdir():
             path.unlink()
         async with self.app_client.post(
@@ -262,16 +303,12 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
                 await response.json(),
                 {"timezone": self.zone.key, "days": {day: 2}, "recovered_days": [day]},
             )
-        with patch.object(archive, "_encode") as encode:
-            async with self.app_client.post(
-                "/v1/calendar-exports",
-                headers=self.authorized,
-                json={"start_date": day, "end_date": day, "daily": True},
-            ) as response:
-                self.assertEqual(response.status, 202)
-            await recorder.export_task
-            self.assertEqual(encode.call_args.args[0], [folder / "near-noon.jpg"])
-        self.assertEqual((await self.status())["export"]["state"], "complete")
+        await self.export(
+            {"start_date": day, "end_date": day, "daily": True},
+            path="/v1/calendar-exports",
+        )
+        await self.phase("complete")
+        self.assertEqual(self.renderer.received[0][2:], (4, [self.camera.jpeg]))
 
     async def test_calendar_unavailable_archive(self):
         app = await self.start_app(self.options)
@@ -375,92 +412,154 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(self.camera.requests, ["/capture"])
 
-    async def test_scheduled_capture_retries_while_export_runs_and_status_survives_restart(
-        self,
-    ):
-        app = await self.start_app(self.options)
-        recorder = app[_RECORDER]
+    async def test_scheduled_capture_retries_while_export_runs(self):
+        recorder = await self.app_with_photos()
         await recorder.capture_task
-        await recorder.maintenance_task
-        archive = await recorder._get_archive()
-        render_started = asyncio.Event()
-        allow_render = Event()
-        loop = asyncio.get_running_loop()
-
-        def render_range(start, end, *, daily):
-            loop.call_soon_threadsafe(render_started.set)
-            if not allow_render.wait(5):
-                raise RuntimeError("Test export did not resume")
-            return 1
-
-        data = {"start_date": datetime.now(self.zone).date().isoformat()}
-        with patch.object(archive, "render_range", side_effect=render_range):
-            try:
-                async with self.app_client.post(
-                    "/v1/exports", headers=self.authorized, json=data
-                ) as response:
-                    self.assertEqual(response.status, 202)
-                    job_id = (await response.json())["id"]
-                await asyncio.wait_for(render_started.wait(), 2)
-                async with self.app_client.post(
-                    "/v1/exports", headers=self.authorized, json=data
-                ) as response:
-                    self.assertEqual(response.status, 409)
-                now = datetime.now(self.zone).replace(
-                    hour=12, minute=0, second=0, microsecond=0
-                )
-                self.daylight.side_effect = None
-                self.daylight.return_value = now.replace(hour=5), now.replace(hour=21)
-                self.camera.invalid_frames = 1
-                await asyncio.wait_for(recorder._capture(now, False), 2)
-                status = await self.status()
-                self.assertEqual(status["last_capture"], now.isoformat())
-                self.assertIsNone(status["capture_error"])
-                self.assertEqual(status["export"]["state"], "running")
-                self.assertEqual(self.camera.requests, ["/capture", "/capture"])
-                self.assertEqual(
-                    list(archive.originals.glob("*/*.jpg"))[0].read_bytes(),
-                    self.camera.jpeg,
-                )
-            finally:
-                allow_render.set()
-            await recorder.export_task
+        self.renderer.hold = True
+        job_id = await self.export(self.today)
+        await self.phase("running")
+        now = datetime.now(self.zone).replace(
+            hour=13, minute=0, second=0, microsecond=0
+        )
+        self.camera.requests.clear()
+        self.camera.invalid_frames = 1
+        await asyncio.wait_for(recorder._capture(now, False), 2)
         status = await self.status()
+        self.assertEqual(status["last_capture"], now.isoformat())
+        self.assertIsNone(status["capture_error"])
+        self.assertEqual(status["export"]["state"], "running")
+        self.assertEqual(self.camera.requests, ["/capture", "/capture"])
+        await until(lambda: self.renderer.job)
+        self.renderer.finish()
+        status = await self.phase("complete")
         self.assertEqual(status["export"]["id"], job_id)
-        self.assertEqual(status["export"]["state"], "complete")
-        self.assertEqual(status["export"]["count"], 1)
+        # The photo taken during the render belongs to the next export.
+        self.assertEqual(status["export"]["count"], 2)
         await self.app_client.close()
         await self.start_app(Options(self.options.api_token))
         self.assertEqual(await self.status(), status)
 
-    async def test_shutdown_stops_the_encoder_and_persists_failed_export(self):
-        app = await self.start_app(self.options)
-        recorder = app[_RECORDER]
-        archive = await recorder._get_archive()
-        render_started = asyncio.Event()
-        loop = asyncio.get_running_loop()
+    async def test_an_export_survives_an_app_restart(self):
+        await self.app_with_photos()
+        self.renderer.hold = True
+        job_id = await self.export(self.today)
+        await until(lambda: self.renderer.job)
+        await asyncio.wait_for(self.app_client.close(), 2)
+        self.renderer.finish()
+        await self.start_app(self.options)
+        export = (await self.phase("complete"))["export"]
+        self.assertEqual((export["id"], export["count"]), (job_id, 2))
+        self.assertEqual(len(self.renderer.received), 1)
+        self.assertTrue((self.media / "Custom" / "Latest.mp4").exists())
 
-        def render_range(start, end, *, daily):
-            loop.call_soon_threadsafe(render_started.set)
-            if not archive._encoding_stopped.wait(5):
-                raise RuntimeError("Test export did not stop")
-            raise ArchiveError("encoding stopped")
+    async def test_waiting_cancelling_and_choosing_other_dates(self):
+        await self.app_with_photos()
+        await self.export(self.today)
+        first = await self.phase("complete")
+        self.assertEqual(first["latest_export"]["id"], first["export"]["id"])
 
-        data = {"start_date": datetime.now(self.zone).date().isoformat()}
-        with patch.object(archive, "render_range", side_effect=render_range):
-            async with self.app_client.post(
-                "/v1/exports", headers=self.authorized, json=data
-            ) as response:
-                self.assertEqual(response.status, 202)
-                job_id = (await response.json())["id"]
-            await asyncio.wait_for(render_started.wait(), 2)
-            await asyncio.wait_for(self.app_client.close(), 2)
+        self.renderer.offline = True
+        job_id = await self.export(self.today)
+        status = await self.phase("waiting")
+        # An older integration sees a state that it knows.
+        self.assertEqual(status["export"]["state"], "queued")
+        self.assertEqual(
+            status["export"].keys(), {"id", "state", "message", "count"}
+        )
+        self.assertIn("Waiting for the renderer", status["export"]["message"])
+        self.assertEqual(status["latest_export"], first["latest_export"])
+        await self.export(self.today, 409)
+        self.assertEqual(await self.cancel("another"), 409)
+        self.assertEqual(await self.cancel(job_id), 204)
+        status = await self.status()
+        self.assertEqual(status["export_phase"], "cancelled")
+        self.assertEqual(status["export"]["state"], "idle")
+        self.assertEqual(await self.cancel(job_id), 409)
 
-        await self.start_app(Options(self.options.api_token))
+        second = await self.export(self.today)
+        await self.phase("waiting")
+        self.renderer.offline = False
+        status = await self.phase("complete")
+        self.assertEqual(status["latest_export"]["id"], second)
+        self.assertEqual(await self.cancel(second), 409)
+
+    async def test_an_export_without_a_renderer_waits_and_says_why(self):
+        with patch("server._render_client", return_value=None):
+            await self.app_with_photos()
+        await self.export(self.today)
+        message = (await self.phase("waiting"))["export"]["message"]
+        self.assertIn("No renderer is set up", message)
+        # Setting one up later is enough.
+        await self.app_client.close()
+        await self.start_app(self.options)
+        await self.phase("complete")
+
+    async def test_a_rendering_export_cannot_be_cancelled(self):
+        await self.app_with_photos()
+        self.renderer.hold = True
+        job_id = await self.export(self.today)
+        await until(lambda: self.renderer.job)
+        self.assertEqual(await self.cancel(job_id), 409)
+        self.renderer.finish()
+        await self.phase("complete")
+
+    async def test_an_export_without_photos_fails_and_the_next_one_works(self):
+        await self.app_with_photos()
+        yesterday = datetime.now(self.zone).date() - timedelta(days=1)
+        await self.export({"start_date": yesterday.isoformat()})
         export = (await self.status())["export"]
-        self.assertEqual(export["id"], job_id)
         self.assertEqual(export["state"], "failed")
-        self.assertIn("app is stopping", export["message"])
+        self.assertIn("no daylight originals", export["message"])
+        await self.export(self.today)
+        await self.phase("complete")
+
+    async def test_updating_from_1_2_0(self):
+        done = {"id": "old", "state": "complete", "message": "Exported 9", "count": 9}
+        self.work.mkdir()
+        for state in ("complete", "running"):
+            with self.subTest(state):
+                (self.work / "status.json").write_text(
+                    json.dumps(
+                        {
+                            "last_capture": None,
+                            "capture_error": None,
+                            "archive_error": None,
+                            "export": {**done, "state": state},
+                        }
+                    )
+                )
+                app = await self.start_app(self.options)
+                await app[_RECORDER].maintenance_task
+                status = await self.status()
+                if state == "complete":
+                    self.assertEqual(status["export"], done)
+                    self.assertEqual(
+                        status["latest_export"],
+                        {"id": "old", "message": "Exported 9", "count": 9},
+                    )
+                else:
+                    self.assertEqual(status["export_phase"], "failed")
+                    self.assertIn("restarted", status["export"]["message"])
+                    self.assertIsNone(status["latest_export"])
+                await self.app_client.close()
+
+    async def test_scheduled_videos_and_their_errors(self):
+        recorder = await self.app_with_photos()
+        archive = await recorder._get_archive()
+        now = datetime.now(self.zone)
+        archive.store_frame(
+            now.replace(hour=12, minute=0) - timedelta(days=1), b"yesterday"
+        )
+        self.renderer.failures = ["broken photo"]
+        await recorder._maintain(now, None)
+        async with asyncio.timeout(5):
+            while (await self.status())["archive_error"] is None:
+                await asyncio.sleep(0.01)
+        yesterday = (now - timedelta(days=1)).date()
+        self.assertEqual(
+            (await self.status())["archive_error"],
+            f"Daily video {yesterday}: broken photo",
+        )
 
 
 class ExportRangeTest(unittest.TestCase):

@@ -32,4 +32,4 @@ Port 8443 serves the API. Port 8080 answers only `/health`, without a certificat
 python -m unittest discover -s tests
 ```
 
-This needs FFmpeg, OpenSSL and the packages in `wittcam/rootfs/requirements.txt`. Raise `VERSION` to publish a new image when the change is merged to `master`.
+This needs FFmpeg, OpenSSL and the packages in `wittcam/rootfs/requirements.txt`. It also joins the real app to the real renderer. Raise `VERSION` to publish a new image when the change is merged to `master`.

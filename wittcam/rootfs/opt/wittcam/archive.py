@@ -14,18 +14,22 @@ import re
 import shutil
 import subprocess
 import tempfile
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 
 from PIL import Image
+
+from jobs import DAILY, EXPORT, GROWTH, JobExists, JobQueue
 
 
 _LOGGER = logging.getLogger(__name__)
 
 MIN_FREE_BYTES = 5 * 1024**3
 FFMPEG_TIMEOUT_SECONDS = 15 * 60
-LONG_ENCODE_SECONDS_PER_FRAME = 4
-ENCODE_OVERHEAD_BYTES = 16 * 1024**2
+# The renderer's size limit does not count the last packet and the MP4 index.
+VIDEO_OVERHEAD_BYTES = 16 * 1024**2
+ALL_PHOTOS_FPS = 12
+ONE_PHOTO_A_DAY_FPS = 4
 DAILY_RETENTION_DAYS = 30
 ORIGINAL_RETENTION_DAYS = 365
 FRAME_INTERVAL_SECONDS = 5 * 60
@@ -78,7 +82,9 @@ class Archive:
         self.daily = self.media_dir / "Daily"
         self.growth = self.media_dir / "Plant growth"
         self.custom = self.media_dir / "Custom"
-        self._encoding_stopped = Event()
+        self._recovery_stopped = Event()
+        # Maintenance decides which videos are missing while finished ones are published.
+        self._publication = Lock()
         self._verified_stats: dict[date, tuple[tuple[int, ...], tuple[int, ...]]] = {}
         self._last_original_prune: date | None = None
         for directory in (self.frames, self.originals, self.recovered, self.noon, self.verified, self.daily, self.growth, self.custom):
@@ -296,9 +302,8 @@ class Archive:
                 counts[day.isoformat()] = len(frames)
         return counts, recovered_days
 
-    def render_range(self, start: datetime, end: datetime, *, daily: bool = False) -> int:
-        """Publish the selected daylight frames and return the number encoded."""
-        self._check_encoding()
+    def select_range(self, start: datetime, end: datetime, *, daily: bool = False) -> list[str]:
+        """Return the selected daylight frames in playback order, as paths inside the archive."""
         try:
             self._check_time(start)
             self._check_time(end)
@@ -310,15 +315,12 @@ class Archive:
         date_difference = (end.date() - start.date()).days
         if date_difference > ORIGINAL_RETENTION_DAYS:
             raise ArchiveError(f"the start and end dates must be within {ORIGINAL_RETENTION_DAYS} days")
-
-        destination = self.custom / "Latest.mp4"
-        for path in (self.originals, self.recovered, self.custom, destination):
+        for path in (self.originals, self.recovered, self.custom, self.destination(EXPORT, "")):
             if path.is_symlink():
                 raise ArchiveError(f"archive path is a symlink: {path}")
         frames = []
         try:
             for offset in range(date_difference + 1):
-                self._check_encoding()
                 day = start.date() + timedelta(days=offset)
                 originals = self.iter_day(day)
                 selected = [path for path in originals
@@ -339,89 +341,75 @@ class Archive:
                     frames.extend([self.recovered / day.isoformat() / "near-noon.jpg"] if daily else recovered)
             if not frames:
                 raise ArchiveError("there are no daylight originals in the selected range")
-
-            jpeg_bytes = sum(path.stat().st_size for path in frames)
-            # Leave headroom for the muxer's final packet and MP4 index after its size limit.
-            max_output_bytes = shutil.disk_usage(self.custom).free - MIN_FREE_BYTES - ENCODE_OVERHEAD_BYTES
-            if max_output_bytes < jpeg_bytes:
+            if self.output_limit() < sum(path.stat().st_size for path in frames):
                 raise DiskSpaceLow("there is not enough space to render this range and keep 5 GiB free")
-
-            timeout = max(FFMPEG_TIMEOUT_SECONDS, len(frames) * LONG_ENCODE_SECONDS_PER_FRAME)
-            self._encode(frames, destination, 4 if daily else 12, max_output_bytes=max_output_bytes, timeout=timeout)
         except OSError as exc:
-            raise ArchiveError(f"could not render custom video: {exc}") from exc
-        return len(frames)
+            raise ArchiveError(f"could not select photos: {exc}") from exc
+        return self._inside(frames)
 
-    def stop_encoding(self) -> None:
-        """Stop active and queued encodes when this archive is unloaded."""
-        self._encoding_stopped.set()
+    def _inside(self, frames: list[Path]) -> list[str]:
+        for source in frames:
+            if source.is_symlink() or source.parent.is_symlink():
+                raise ArchiveError(f"source frame is a symlink: {source}")
+        return [source.relative_to(self.work_dir).as_posix() for source in frames]
 
-    def _check_encoding(self) -> None:
-        if self._encoding_stopped.is_set():
-            raise ArchiveError("video encoding stopped because WittCam is unloading")
+    def output_limit(self) -> int:
+        """Return how large a new video may be without using the free space reserve."""
+        limit = shutil.disk_usage(self.media_dir).free - MIN_FREE_BYTES - VIDEO_OVERHEAD_BYTES
+        if limit <= 0:
+            raise DiskSpaceLow("a new video would leave less than 5 GiB free")
+        return limit
 
-    def _encode(
-        self,
-        frames: list[Path],
-        destination: Path,
-        fps: int,
-        *,
-        max_output_bytes: int | None = None,
-        timeout: int = FFMPEG_TIMEOUT_SECONDS,
-    ) -> None:
-        """Verify every encoded frame before replacing the public video."""
-        self._check_encoding()
-        fd, name = tempfile.mkstemp(prefix=".wittcam-", suffix=".tmp", dir=destination.parent)
+    def destination(self, kind: str, target: str) -> Path:
+        return {EXPORT: self.custom / "Latest.mp4",
+                DAILY: self.daily / f"{target}.mp4",
+                GROWTH: self.growth / "Plant growth.mp4"}[kind]
+
+    def new_video_file(self, kind: str, target: str, size: int) -> Path:
+        """Create a private file beside the published video for one of this size."""
+        if size > self.output_limit() + VIDEO_OVERHEAD_BYTES:
+            raise DiskSpaceLow("the finished video would leave less than 5 GiB free")
+        fd, name = tempfile.mkstemp(prefix=".wittcam-", suffix=".tmp",
+                                    dir=self.destination(kind, target).parent)
         os.close(fd)
-        temp = Path(name)
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", prefix=".wittcam-", dir=self.work_dir) as manifest:
-                # Relative file names allow FFmpeg's safe mode and need one scratch inode per video.
-                manifest.write("ffconcat version 1.0\n")
-                for source in frames:
-                    self._check_encoding()
-                    if source.is_symlink() or source.parent.is_symlink():
-                        raise ArchiveError(f"source frame is a symlink: {source}")
-                    relative = source.relative_to(self.work_dir).as_posix()
-                    manifest.write(f"file {relative}\nduration {1 / fps:.9f}\n")
-                manifest.flush()
-                command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                           "-xerror", "-threads", "1", "-filter_threads", "1", "-r", str(fps),
-                           "-f", "concat", "-safe", "1", "-protocol_whitelist", "file",
-                           "-format_whitelist", "concat,image2,jpeg_pipe,mjpeg", "-i", manifest.name, "-vf",
-                           "scale=1600:1200:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                           "pad=1600:1200:(ow-iw)/2:(oh-ih)/2,setsar=1", "-c:v", "libx264", "-preset", "veryfast",
-                           "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
-                if max_output_bytes is not None:
-                    command.extend(["-fs", str(max_output_bytes)])
-                command.extend(["-f", "mp4", str(temp)])
-                self._run(command, "encode", timeout=timeout)
-            result = self._run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror",
-                                "-threads", "1", "-i", str(temp), "-map", "0:v:0",
-                                "-progress", "pipe:1", "-stats_period", "60", "-f", "null", "-"],
-                               "verify", timeout=timeout)
-            decoded = 0
-            for line in result.stdout.splitlines():
-                if line.startswith(b"frame="):
-                    decoded = int(line.removeprefix(b"frame="))
-            if decoded != len(frames):
-                raise ArchiveError(f"verification decoded {decoded} frames, expected {len(frames)}")
-            self._check_encoding()
-            os.replace(temp, destination)
-        finally:
-            temp.unlink(missing_ok=True)
+        return Path(name)
+
+    def publish(self, kind: str, target: str, photos: list[str], video: Path, sha256: str) -> None:
+        """Replace the public video with a verified one. The file must already be synced to disk."""
+        destination = self.destination(kind, target)
+        with self._publication:
+            if destination.is_symlink():
+                raise ArchiveError(f"archive path is a symlink: {destination}")
+            os.replace(video, destination)
+            self._sync_directory(destination.parent)
+            if kind == DAILY:
+                day = date.fromisoformat(target)
+                marker = self.verified / f"{target}.sha256"
+                self._atomic_bytes(marker, sha256.encode())
+                self._verified_stats[day] = self._file_stat(destination), self._file_stat(marker)
+                self._keep_noon_photo(day, [self.work_dir / photo for photo in photos])
+            elif kind == GROWTH:
+                self._atomic_bytes(self.work_dir / "growth-signature", target.encode())
+
+    def stop_recovery(self) -> None:
+        """Stop reading legacy videos when this archive is unloaded."""
+        self._recovery_stopped.set()
+
+    def _check_running(self) -> None:
+        if self._recovery_stopped.is_set():
+            raise ArchiveError("archive maintenance stopped because WittCam is unloading")
 
     def _run(
         self, command: list[str], operation: str, *, timeout: int = FFMPEG_TIMEOUT_SECONDS
     ) -> subprocess.CompletedProcess:
-        self._check_encoding()
+        self._check_running()
         deadline = monotonic() + timeout
         try:
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as process:
                 try:
                     while True:
-                        self._check_encoding()
+                        self._check_running()
                         remaining = deadline - monotonic()
                         if remaining <= 0:
                             raise ArchiveError(f"ffmpeg {operation} timed out after {timeout} seconds")
@@ -435,7 +423,7 @@ class Archive:
                         process.kill()
         except OSError as exc:
             raise ArchiveError(f"ffmpeg {operation} failed: {exc}") from exc
-        self._check_encoding()
+        self._check_running()
         if process.returncode:
             detail = stderr.decode(errors="replace").strip()
             raise ArchiveError(f"ffmpeg {operation} failed: {detail}")
@@ -470,27 +458,63 @@ class Archive:
         seconds = int(clock[:2]) * 3600 + int(clock[2:4]) * 60 + int(clock[4:6])
         return abs((seconds - 12 * 3600) * 1_000_000 + int(clock[6:12]))
 
-    def _finish_day(self, day: date) -> None:
-        noon = self.noon / f"{day.isoformat()}.jpg"
-        output = self.daily / f"{day.isoformat()}.mp4"
-        marker = self.verified / f"{day.isoformat()}.sha256"
-        verified = marker.exists() or marker.is_symlink()
-        if verified:
-            self._check_verified(day, output, marker)
-            if noon.exists():
-                return
-        frames = self.iter_day(day)
-        if not frames:
-            return
-        if not verified:
-            # A photo from an earlier failed attempt could be corrupt.
-            noon.unlink(missing_ok=True)
-            self._encode(frames, output, 12)
-            self._atomic_bytes(marker, self._file_hash(output).encode())
-            self._verified_stats[day] = self._file_stat(output), self._file_stat(marker)
+    def _keep_noon_photo(self, day: date, frames: list[Path]) -> None:
         nearest = min(frames, key=self._distance_from_noon)
         if self._distance_from_noon(nearest) <= 2 * 3600 * 1_000_000:
-            self._atomic_bytes(noon, nearest.read_bytes())
+            self._atomic_bytes(self.noon / f"{day.isoformat()}.jpg", nearest.read_bytes())
+
+    def _schedule_day(self, day: date, queue: JobQueue) -> None:
+        """Queue the day's video, unless a verified one is already published."""
+        noon = self.noon / f"{day.isoformat()}.jpg"
+        marker = self.verified / f"{day.isoformat()}.sha256"
+        with self._publication:
+            verified = marker.exists() or marker.is_symlink()
+            if verified:
+                self._check_verified(day, self.destination(DAILY, day.isoformat()), marker)
+                if noon.exists():
+                    return
+            frames = self.iter_day(day)
+            if not frames:
+                return
+            if verified:
+                self._keep_noon_photo(day, frames)
+                return
+            # A photo from an earlier failed attempt could be corrupt.
+            noon.unlink(missing_ok=True)
+            try:
+                queue.add(DAILY, day.isoformat(), ALL_PHOTOS_FPS, self._inside(frames))
+            except JobExists:
+                pass
+
+    def schedule_growth(self, today: date, queue: JobQueue) -> None:
+        """Queue the plant growth video if the photos that belong in it have changed."""
+        selected = []
+        for photo in sorted(self.noon.glob("*.jpg")):
+            try:
+                day = date.fromisoformat(photo.stem)
+            except ValueError:
+                continue
+            if today - timedelta(days=56) <= day < today:
+                selected.append(photo)
+        marker = self.work_dir / "growth-signature"
+        output = self.destination(GROWTH, "")
+        with self._publication:
+            if not selected:
+                queue.drop_growth()
+                output.unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+                return
+            digest = hashlib.sha256()
+            for photo in selected:
+                digest.update(photo.name.encode())
+            signature = digest.hexdigest()
+            if output.exists() and marker.exists() and marker.read_text() == signature:
+                queue.drop_growth()
+                return
+            try:
+                queue.add(GROWTH, signature, ONE_PHOTO_A_DAY_FPS, self._inside(selected))
+            except JobExists:
+                pass
 
     def _recover_day(self, day: date) -> None:
         """Recover the bright portion of a verified legacy video, in frame order."""
@@ -529,7 +553,7 @@ class Archive:
             if len(list(stage.iterdir())) != count:
                 raise ArchiveError(f"recovery decoded an unexpected number of frames for {day}")
             for index in range(first, last + 1):
-                self._check_encoding()
+                self._check_running()
                 path = stage / f"frame-{index:03d}.jpg"
                 with Image.open(path) as image:
                     if image.format != "JPEG":
@@ -554,19 +578,27 @@ class Archive:
                 "brightness_threshold": RECOVERY_BRIGHTNESS,
                 "capture_times": None,
             }, indent=2).encode())
-            self._check_encoding()
+            self._check_running()
             self._sync_directory(stage)
             os.rename(stage, destination)
             self._sync_directory(self.recovered)
         _LOGGER.info("Recovered %s: %d frames from verified video SHA-256 %s", day, count, source_hash)
 
-    def _expire_originals(self, today: date) -> None:
+    def _expire_originals(self, today: date, needed: set[str]) -> None:
+        """Delete frames after a year, but keep a day that an unfinished video still needs.
+
+        When space runs out, new photos matter more than a video that is a year late.
+        """
         if today == self._last_original_prune:
             return
+        if shutil.disk_usage(self.originals).free < MIN_FREE_BYTES:
+            needed = set()
         cutoff = today - timedelta(days=ORIGINAL_RETENTION_DAYS)
         for day, folder in self._dated_directories(self.originals):
             if day >= cutoff:
                 break
+            if f"originals/{folder.name}" in needed:
+                continue
             for _, frame in self._frame_paths(folder):
                 legacy = self.frames / folder.name / frame.name
                 if not legacy.exists() and not legacy.is_symlink():
@@ -575,37 +607,40 @@ class Archive:
         for day, folder in self._dated_directories(self.recovered):
             if day >= cutoff:
                 break
-            shutil.rmtree(folder)
+            if f"recovered/{folder.name}" not in needed:
+                shutil.rmtree(folder)
         self._last_original_prune = today
 
-    def maintain(self, now: datetime) -> None:
+    def maintain(self, now: datetime, queue: JobQueue) -> None:
+        """Queue missing videos, recover legacy days and delete what is past its retention."""
         self._check_time(now)
-        self._check_encoding()
+        self._check_running()
         today = now.date()
         failures = []
         incomplete_days = set()
         migration_unavailable = False
-        days_to_encode = [today - timedelta(days=offset) for offset in range(DAILY_RETENTION_DAYS, 0, -1)]
+        days_to_render = [today - timedelta(days=offset) for offset in range(DAILY_RETENTION_DAYS, 0, -1)]
         try:
             self._migrate_legacy_through(today - timedelta(days=1))
         except _LegacyMigrationError as exc:
             failures.append(str(exc))
             incomplete_days = exc.incomplete_days
-            days_to_encode = [day for day in days_to_encode if day not in incomplete_days]
+            days_to_render = [day for day in days_to_render if day not in incomplete_days]
         except LegacyFrameConflict as exc:
             failures.append(str(exc))
         except OSError as exc:
             failures.append(str(exc))
-            days_to_encode = []
+            days_to_render = []
             migration_unavailable = True
         cutoff = today - timedelta(days=DAILY_RETENTION_DAYS)
-        for day in days_to_encode:
-            self._check_encoding()
+        queue.drop_daily_before(cutoff.isoformat())
+        for day in days_to_render:
+            self._check_running()
             try:
-                self._finish_day(day)
+                self._schedule_day(day, queue)
             except (ArchiveError, OSError) as exc:
                 failures.append(f"{day}: {exc}")
-        self._check_encoding()
+        self._check_running()
         # A legacy recording with a retained noon JPEG may have been created
         # before originals were kept. Recover it before its daily video expires.
         failed_recovery = set()
@@ -627,7 +662,7 @@ class Archive:
             except (ArchiveError, OSError, ValueError) as exc:
                 failed_recovery.add(day)
                 failures.append(f"recovery {day}: {exc}")
-        self._check_encoding()
+        self._check_running()
         for video in self.daily.glob("*.mp4"):
             try:
                 day = date.fromisoformat(video.stem)
@@ -638,31 +673,11 @@ class Archive:
                 (self.verified / f"{day.isoformat()}.sha256").unlink(missing_ok=True)
                 self._verified_stats.pop(day, None)
         try:
-            self._expire_originals(today)
+            self._expire_originals(today, queue.photo_folders())
         except OSError as exc:
             failures.append(f"original retention: {exc}")
-        selected = []
-        for photo in sorted(self.noon.glob("*.jpg")):
-            try:
-                day = date.fromisoformat(photo.stem)
-            except ValueError:
-                continue
-            if today - timedelta(days=56) <= day < today:
-                selected.append(photo)
-        marker = self.work_dir / "growth-signature"
-        output = self.growth / "Plant growth.mp4"
         try:
-            if not selected:
-                output.unlink(missing_ok=True)
-                marker.unlink(missing_ok=True)
-            else:
-                digest = hashlib.sha256()
-                for photo in selected:
-                    digest.update(photo.name.encode())
-                signature = digest.hexdigest()
-                if not output.exists() or not marker.exists() or marker.read_text() != signature:
-                    self._encode(selected, output, 4)
-                    self._atomic_bytes(marker, signature.encode())
+            self.schedule_growth(today, queue)
         except (ArchiveError, OSError) as exc:
             failures.append(f"plant growth: {exc}")
         if failures:

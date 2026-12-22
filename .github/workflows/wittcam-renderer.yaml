@@ -1,27 +1,53 @@
 name: WittCam renderer
 
 # The renderer is not a Home Assistant app, so the app builder leaves it out. It runs on the
-# Kubernetes cluster and renders the videos of the WittCam app.
+# Kubernetes cluster and renders the videos that the WittCam app queues.
 on:
   pull_request:
     branches:
       - master
     paths:
       - "wittcam-renderer/**"
+      - "wittcam/rootfs/**"
       - ".github/workflows/wittcam-renderer.yaml"
   push:
     branches:
       - master
     paths:
       - "wittcam-renderer/**"
+      - "wittcam/rootfs/**"
       - ".github/workflows/wittcam-renderer.yaml"
 
 permissions:
   contents: read
 
 jobs:
+  with-app:
+    name: Render with the WittCam app
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6.1.0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install FFmpeg and the pinned dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install --only-binary=:all: -r wittcam/rootfs/requirements.txt
+
+      - name: Queue, render and publish every kind of video
+        working-directory: wittcam-renderer
+        run: python -m unittest -v tests.test_with_app
+
   image:
     name: Build the image
+    needs: with-app
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
